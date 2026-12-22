@@ -10,7 +10,7 @@ use std::{
 const MAX_FILES: usize = 20_000;
 const MAX_PATH_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_TTL: Duration = Duration::from_secs(3);
-const MAX_ROOTS: usize = 16;
+const MAX_ROOTS: usize = 33;
 
 struct IndexedFile {
     path: String,

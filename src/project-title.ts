@@ -19,33 +19,41 @@ export function normalizeProjectDisplayName(raw: string): string | null {
 
 const MAX_WORKSPACE_ALIAS = 48;
 
+function stripWinVerbatim(raw: string): string {
+  if (/^(?:\\\\\?\\|\\\?\?\\)UNC\\/i.test(raw)) return `\\\\${raw.slice(8)}`;
+  if (/^(?:\\\\\?\\|\\\?\?\\)/.test(raw)) return raw.slice(4);
+  return raw;
+}
+
 /** Normalizes a workspace root path into a comparison key matching Rust's `workspace_path_key_on`. */
 export function workspaceRootKey(raw: string): string {
   const trimmed = raw.trim();
-  const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed);
+  const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed) || /^\\\?\?\\/.test(trimmed);
   if (isWin) {
-    let stripped = trimmed;
-    if (/^\\\\\?\\UNC\\/i.test(stripped)) stripped = `\\\\${stripped.slice(8)}`;
-    else if (/^\\\\\?\\/.test(stripped)) stripped = stripped.slice(4);
-    let win = stripped.replace(/\//g, '\\');
-    if (/^[A-Za-z]:$/.test(win)) win = `${win[0].toUpperCase()}:\\`;
-    else if (/^[A-Za-z]:\\/.test(win)) {
-      const rest = win.slice(3).replace(/\\+$/, '');
-      win = rest ? `${win[0].toUpperCase()}:\\${rest}` : `${win[0].toUpperCase()}:\\`;
-    } else {
-      win = win.replace(/\\+$/, '');
+    const win = stripWinVerbatim(trimmed).replace(/\//g, '\\');
+    if (win.startsWith('\\\\')) {
+      const parts = win.slice(2).split('\\').filter(Boolean);
+      return parts.length ? `\\\\${parts.join('\\')}`.toLowerCase() : '\\\\';
     }
-    return win.toLowerCase();
+    if (/^[A-Za-z]:/.test(win)) {
+      const drive = win[0].toUpperCase();
+      const parts = win.slice(2).split('\\').filter(Boolean);
+      return (parts.length ? `${drive}:\\${parts.join('\\')}` : `${drive}:\\`).toLowerCase();
+    }
+    const parts = win.split('\\').filter(Boolean);
+    return (win.startsWith('\\') ? `\\${parts.join('\\')}` : parts.join('\\')).toLowerCase();
   }
-  const clean = trimmed.replace(/\/+$/, '');
-  return clean || '/';
+  const absolute = trimmed.startsWith('/');
+  const parts = trimmed.split('/').filter(Boolean);
+  if (!parts.length) return absolute ? '/' : '';
+  return absolute ? `/${parts.join('/')}` : parts.join('/');
 }
 
 /** Derives a safe default alias from either a POSIX or Windows path. */
 export function defaultFolderAlias(path: string): string {
   const trimmed = path.trim();
-  const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed);
-  const parts = (isWin ? trimmed.replace(/^\\\\\?\\/, '').split(/[\\/]/) : trimmed.split('/')).filter(Boolean);
+  const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed) || /^\\\?\?\\/.test(trimmed);
+  const parts = (isWin ? stripWinVerbatim(trimmed).split(/[\\/]/) : trimmed.split('/')).filter(Boolean);
   let last = parts.at(-1) ?? trimmed;
   if (/^[A-Za-z]:$/.test(last)) last = last[0].toLowerCase();
   const clean = last.replace(/[\u0000-\u001f\u007f-\u009f\s/\\@"'“”()[\]{},;]/g, '-').replace(/^[-.]+|[-.]+$/g, '');

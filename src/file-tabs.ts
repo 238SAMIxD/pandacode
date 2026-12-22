@@ -110,15 +110,7 @@ export function createFileTabs(deps: Deps) {
     strip.hidden = !entry?.tabs.length;
     view.hidden = !active || !entry?.visible;
     if (!entry?.tabs.length) { strip.innerHTML = ''; view.innerHTML = ''; return; }
-    const rootsByName = new Map<string, Set<string>>();
-    for (const tab of entry.tabs) {
-      const base = name(tab.path);
-      let set = rootsByName.get(base);
-      if (!set) { set = new Set(); rootsByName.set(base, set); }
-      set.add(tab.context.root ?? '');
-    }
-    const tabAlias = (tab: Tab): string | undefined =>
-      (rootsByName.get(name(tab.path))?.size ?? 0) > 1 ? deps.rootLabel?.(tab.context.root, tab.context) : undefined;
+    const tabAlias = tabAliasLookup(entry);
     const tabButton = (id: string, path: string, label: string, title: string, glyph: string) => {
       const selected = entry.active === id;
       return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(id)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(title)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
@@ -207,9 +199,21 @@ export function createFileTabs(deps: Deps) {
     const tab = current(); if (tab) void load(tab);
   }
 
+  function tabAliasLookup(entry: Thread): (tab: Tab) => string | undefined {
+    const rootsByName = new Map<string, Set<string>>();
+    for (const tab of entry.tabs) {
+      const base = name(tab.path);
+      let set = rootsByName.get(base);
+      if (!set) { set = new Set(); rootsByName.set(base, set); }
+      set.add(tab.context.root ?? '');
+    }
+    return (tab: Tab): string | undefined =>
+      (rootsByName.get(name(tab.path))?.size ?? 0) > 1 ? deps.rootLabel?.(tab.context.root, tab.context) : undefined;
+  }
+
   function close(id: string, entry = thread()): void {
     if (!entry) return;
-    const index = entry.tabs.findIndex(tab => tabKey(tab.path, tab.context.root) === id || tab.path === id); if (index < 0) return;
+    const index = entry.tabs.findIndex(tab => tabKey(tab.path, tab.context.root) === id); if (index < 0) return;
     if (dirty(entry.tabs[index]) || entry.tabs[index].saving) { deps.notify('Save or discard edits before closing this file.'); return; }
     const removedKey = tabKey(entry.tabs[index].path, entry.tabs[index].context.root);
     entry.tabs = entry.tabs.filter(tab => tabKey(tab.path, tab.context.root) !== removedKey);
@@ -222,15 +226,17 @@ export function createFileTabs(deps: Deps) {
   }
 
   function syncControls(): void {
-    const tab = current(); if (!tab) return;
+    const entry = thread(), tab = current(); if (!entry || !tab) return;
     const save = view.querySelector<HTMLButtonElement>('[data-file-tab="save"]');
     if (save) { save.disabled = Boolean(tab.saving) || !dirty(tab); save.textContent = tab.saving ? 'Saving…' : 'Save'; }
     const discard = view.querySelector<HTMLButtonElement>('[data-file-tab="discard"]');
     if (discard) discard.disabled = Boolean(tab.saving) || !dirty(tab);
     syncSelection();
-    for (const entry of thread()?.tabs ?? []) {
-      const label = strip.querySelector<HTMLElement>(`[data-tab="${CSS.escape(tabKey(entry.path, entry.context.root))}"] [role="tab"]>span`);
-      if (label) label.textContent = name(entry.path) + (dirty(entry) ? ' ●' : '');
+    const tabAlias = tabAliasLookup(entry);
+    for (const item of entry.tabs) {
+      const alias = tabAlias(item);
+      const label = strip.querySelector<HTMLElement>(`[data-tab="${CSS.escape(tabKey(item.path, item.context.root))}"] [role="tab"]>span`);
+      if (label) label.textContent = (alias ? `${alias}/` : '') + name(item.path) + (dirty(item) ? ' ●' : '');
     }
   }
 

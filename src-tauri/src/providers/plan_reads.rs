@@ -583,7 +583,12 @@ fn acp_allowed_with_policy_and_dirs(
     }
 
     if kind == "search" {
-        if !safe_path(&cwd_path, &home.parts) || lower(&home.parts).starts_with(&lower(&cwd_path.parts)) {
+        if !safe_path(&cwd_path, &home.parts)
+            || lower(&home.parts).starts_with(&lower(&cwd_path.parts))
+            || search_roots
+                .iter()
+                .any(|root| lower(&home.parts).starts_with(&lower(&root.parts)))
+        {
             return false;
         }
         let title_lower = title.to_ascii_lowercase();
@@ -2778,6 +2783,18 @@ mod tests {
             None,
             &base.to_string_lossy(),
             &[extra_str.as_str()],
+            Some(&home_str),
+            PlanReadPolicy::Sandboxed,
+        ));
+
+        // Search targeting an additional dir that is an ancestor of $HOME must be denied in ACP too.
+        assert!(!acp_allowed_with_policy_and_dirs(
+            "search",
+            &json!({"title": "grep", "rawInput": {"pattern": "foo", "path": base.to_string_lossy()}}),
+            None,
+            None,
+            &primary_str,
+            &[base.to_string_lossy().as_ref()],
             Some(&home_str),
             PlanReadPolicy::Sandboxed,
         ));

@@ -262,7 +262,7 @@ export function mountFileMentions(textarea: HTMLTextAreaElement, options: Option
   }
   function choose(path: string): void {
     const keyOf = (item: MentionEntry) => item.root ? `${item.root}\0${item.path}` : item.path;
-    const current = token(), file = files.find(item => keyOf(item) === path || item.path === path);
+    const current = token(), file = files.find(item => keyOf(item) === path);
     if (!current || !file || loading || context !== options.contextKey()) return;
     if (file.settings) { close(true); openSettings(file.settings); return; }
     const targetPath = file.rootAlias ? `${file.rootAlias}/${file.path}` : file.path;

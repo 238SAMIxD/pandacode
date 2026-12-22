@@ -1118,7 +1118,10 @@ const fileTabs = createLazyFileTabs({
       }
     }
     if (command !== 'workspace_image' || typeof args?.sessionId !== 'string') return call<T>(command, args);
-    const expectedCheckout = await readAgentImageCheckout(args.sessionId, typeof args.projectId === 'string' ? args.projectId : undefined);
+    const rootArg = typeof args.root === 'string' && args.root ? args.root : undefined;
+    const expectedCheckout = rootArg
+      ? await call<string>('workspace_checkout_id', { projectId: args.projectId, sessionId: args.sessionId, root: rootArg })
+      : await readAgentImageCheckout(args.sessionId, typeof args.projectId === 'string' ? args.projectId : undefined);
     return call<T>(command, { ...args, expectedCheckout });
   },
   canAttach: context => Boolean(state.sessionId) && (context.sessionId === state.sessionId || (!context.sessionId && isPendingDraft(state.sessionId))),
@@ -1206,7 +1209,7 @@ document.querySelector<HTMLElement>('#inspector-content')!.addEventListener('key
   const rows = [...document.querySelectorAll<HTMLButtonElement>('#inspector-content .file-row>button:first-child')], index = rows.indexOf(anchor as HTMLButtonElement);
   if (directory && (event.key === 'ArrowRight' && anchor.getAttribute('aria-expanded') === 'false' || event.key === 'ArrowLeft' && anchor.getAttribute('aria-expanded') === 'true')) { anchor.click(); return; }
   const parent = path.split('/').slice(0, -1).join('/');
-  const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1) : event.key === 'ArrowLeft' ? rows.find(row => row.dataset.path === parent) : rows[index + (event.key === 'ArrowUp' ? -1 : 1)];
+  const next = event.key === 'Home' ? rows[0] : event.key === 'End' ? rows.at(-1) : event.key === 'ArrowLeft' ? rows.find(row => row.dataset.path === parent && (row.dataset.root || undefined) === root) : rows[index + (event.key === 'ArrowUp' ? -1 : 1)];
   next?.focus();
 });
 const pullView = createLazyPullView({
@@ -1249,7 +1252,8 @@ async function detectPullRequest(sessionId: string): Promise<void> {
 const { loadWorktrees, worktrees } = createLazyWorktrees(loadGithub, {
   call, modal, closeModal, notify, notifyError, showChoices,
   session, project,
-  git: () => state.git, gitError: () => state.gitError,
+  git: () => state.repoStatuses.find(r => r.isPrimary)?.git ?? state.git,
+  gitError: () => state.repoStatuses.find(r => r.isPrimary)?.error ?? state.gitError,
   draft: () => promptField()?.value ?? '',
   attachable: () => newTaskView(),
   computer: (task, fresh) => computerControl(task, fresh, remoteTargets, remoteChoice, cloudTargets, remoteChoiceName) + botTaskControl(task, fresh),
@@ -2180,12 +2184,14 @@ function canonicalFileContext(context: { projectId: string; sessionId?: string; 
 function parseAttachedFile(s: Session, raw: string): { path: string; root?: string; label: string } {
   const p = projectOf(s.projectId);
   if (raw.startsWith('@') && p?.additionalFolders?.length) {
-    const slash = raw.indexOf('/', 1);
-    if (slash > 1) {
-      const alias = raw.slice(1, slash);
+    const quoted = raw.startsWith('@"') && raw.endsWith('"') && raw.length > 3;
+    const inner = quoted ? raw.slice(2, -1) : raw.slice(1);
+    const slash = inner.indexOf('/');
+    if (slash > 0) {
+      const alias = inner.slice(0, slash);
       const matched = projectRoots(p).find(r => !r.isPrimary && r.alias.toLowerCase() === alias.toLowerCase());
       if (matched) {
-        const rel = raw.slice(slash + 1);
+        const rel = inner.slice(slash + 1);
         return { path: rel, root: matched.key, label: `${matched.alias}/${rel.split('/').pop() ?? rel}` };
       }
     }
@@ -9017,9 +9023,10 @@ async function refreshInspector(): Promise<void> {
       state.openRootFolders = new Set(roots.map(r => r.key));
     }
     if (!state.selectedRepoRoot || !roots.some(r => r.key === state.selectedRepoRoot)) state.selectedRepoRoot = roots[0].key;
+    const selectedRoot = state.selectedRepoRoot || roots[0].key;
     const [repoResult, jjResult, rootListings, children] = await Promise.all([
       call<WorkspaceRepoStatus[]>('git_workspace_status', { ...context, attended: true }).then(v => ({ ok: true as const, v }), e => ({ ok: false as const, e })),
-      call<JjStatus>('jj_status', { ...context, attended: true }).then(v => ({ ok: true as const, v }), () => ({ ok: false as const })),
+      call<JjStatus>('jj_status', { ...context, root: selectedRoot, attended: true }).then(v => ({ ok: true as const, v }), () => ({ ok: false as const })),
       Promise.allSettled(roots.map(r => call<FileEntry[]>('list_files', { ...context, path: '', root: r.key }))),
       Promise.allSettled(folders.map(entry => { const s = splitFolderKey(entry); return call<FileEntry[]>('list_files', { ...context, path: s.path, root: s.root ?? p.path }); })),
     ]);
@@ -9587,7 +9594,7 @@ function drawInspector(): void {
     filesViewKey = filesKey;
     return;
   }
-  if (state.jj?.isRepo && !state.jj.colocated && (!activeRepoStatus() || activeRepoStatus()!.isPrimary)) {
+  if (state.jj?.isRepo && !state.jj.colocated) {
     const jj = state.jj;
     const active = activeRepoStatus();
     const mount = document.createElement('div');
@@ -9690,7 +9697,10 @@ function attachFile(path: string, root?: string): void {
   if (root && p && !isPrimaryRoot(root, p)) {
     const key = workspaceRootKey(root);
     const matched = projectRoots(p).find(r => !r.isPrimary && workspaceRootKey(r.key) === key);
-    if (matched) token = `@${matched.alias}/${path}`;
+    if (matched) {
+      const joined = `${matched.alias}/${path}`;
+      token = /\s/.test(joined) ? `@"${joined}"` : `@${joined}`;
+    }
   }
   if (state.attachments.includes(token)) { notify('File already attached.'); return; }
   if (state.attachments.length >= 5) { notify('Attach up to 5 files per message.'); return; }
@@ -12319,8 +12329,15 @@ async function action(name: string, element: HTMLElement): Promise<void> {
         const active = activeRepoStatus();
         state.git = active?.git ?? null;
         state.gitError = active?.error ?? '';
+        state.jj = null;
         disposeChangesView();
         renderInspector();
+        const req = inspectorRequest, projId = state.projectId, ctx = workspaceContext();
+        void call<JjStatus>('jj_status', { ...ctx, root: next, attended: true }).then(jj => {
+          if (req !== inspectorRequest || state.selectedRepoRoot !== next || projId !== state.projectId) return;
+          state.jj = jj;
+          if (jj.isRepo) renderInspector();
+        }).catch(() => {});
       }
       break;
     }

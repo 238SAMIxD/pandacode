@@ -636,7 +636,10 @@ fn try_expand_mention(
 
     // Require `<alias>/<relative>` (must contain `/` so bare `@alias` is never rewritten).
     let (alias, rel) = inner.split_once('/')?;
-    let root = roots.iter().find(|r| r.alias == alias)?;
+    let alias_low = alias.to_lowercase();
+    let root = roots
+        .iter()
+        .find(|r| r.alias.to_lowercase() == alias_low)?;
 
     // Leave trailing sentence punctuation untouched for unquoted tokens if needed only on exact
     // cases — keep `.` valid for dotfiles/extensions.
@@ -968,6 +971,40 @@ mod tests {
         let total_matches: usize = text_hits.files.iter().map(|f| f.matches.len()).sum();
         assert_eq!(total_matches, 2000);
         assert!(text_hits.truncated);
+
+        // Case-insensitive alias expansion matches search_files_multi and parseAttachedFile.
+        let ci_roots = vec![
+            ResolvedRoot {
+                key: "/work/frontend".into(),
+                alias: "Frontend".into(),
+                path: PathBuf::from("/work/frontend"),
+                base_path: PathBuf::from("/work/frontend"),
+                is_primary: true,
+                is_worktree: false,
+                worktree_branch: None,
+            },
+            ResolvedRoot {
+                key: "/work/api".into(),
+                alias: "API".into(),
+                path: PathBuf::from("/work/api"),
+                base_path: PathBuf::from("/work/api"),
+                is_primary: false,
+                is_worktree: false,
+                worktree_branch: None,
+            },
+        ];
+        assert_eq!(
+            resolve_workspace_mentions("Read @api/routes.ts", &ci_roots),
+            "Read /work/api/routes.ts"
+        );
+
+        // delete_project_folder_worktrees clears removed secondary folder bindings cleanly.
+        let sec_key = workspace_path_key(&secondary.to_string_lossy());
+        store
+            .delete_project_folder_worktrees(&project.id, &[sec_key])
+            .unwrap();
+        assert!(store.session_worktrees(&s_sec_only.id).unwrap().is_empty());
+        assert!(store.worktree_attachable(&s_sec_only.id).unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

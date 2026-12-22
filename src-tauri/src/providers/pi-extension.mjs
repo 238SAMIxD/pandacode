@@ -361,6 +361,10 @@ export function isSafePlanReadTool(
     const resolved = resolveComponentWise(raw, cwdResolved, homeReal, env);
     if (!resolved) return false;
     if (!withinAnyRoot(resolved) || !isSafeResolved(resolved, homeParts)) return false;
+    if (toolName !== 'read') {
+      const resolvedNorm = resolved.drive ? resolved.parts : normalizeMacPrivateTmp(resolved.parts);
+      if (startsWithParts(homeParts, resolvedNorm)) return false;
+    }
     searchRoots.push(resolved);
   }
 

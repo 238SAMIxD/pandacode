@@ -26,7 +26,11 @@ test('defaultFolderAlias, projectRoots, and workspaceRootKey match Rust rules on
   assert.equal(defaultFolderAlias('C:/repo-a/sub'), 'sub');
   assert.equal(defaultFolderAlias('C:\\repo-a\\sub\\'), 'sub');
   assert.equal(workspaceRootKey('C:/Repo-A/Sub/'), 'c:\\repo-a\\sub');
-  assert.equal(workspaceRootKey('/work/app///'), '/work/app');
+  assert.equal(workspaceRootKey('C://Repo-A///Sub\\\\'), 'c:\\repo-a\\sub');
+  assert.equal(workspaceRootKey('\\??\\C:\\Repo-A\\Sub\\'), 'c:\\repo-a\\sub');
+  assert.equal(workspaceRootKey('\\??\\UNC\\Server\\Share\\Dir\\'), '\\\\server\\share\\dir');
+  assert.equal(workspaceRootKey('/work//app///'), '/work/app');
+  assert.equal(defaultFolderAlias('\\??\\C:\\repo-a\\sub\\'), 'sub');
 
   const longName = 'a'.repeat(48);
   const roots = projectRoots({

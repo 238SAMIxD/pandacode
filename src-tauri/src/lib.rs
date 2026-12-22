@@ -4810,6 +4810,16 @@ fn prepare_additional_folder_path(raw_path: &str) -> Result<(PathBuf, String)> {
     Ok((canonical, normalized))
 }
 
+fn workspace_path_matches_key(path: &str, target_key: &str) -> bool {
+    if workspace_folders::workspace_path_key(path) == target_key {
+        return true;
+    }
+    std::fs::canonicalize(path).ok().is_some_and(|canon| {
+        let display = workspace_folders::display_root_path(&canon);
+        workspace_folders::workspace_path_key(&display) == target_key
+    })
+}
+
 #[tauri::command]
 async fn validate_workspace_folder(
     state: State<'_, AppState>,
@@ -4823,11 +4833,11 @@ async fn validate_workspace_folder(
         let is_git_repo = workspace::is_repository(&canonical).unwrap_or(false);
         let project = store.lock().map_err(|e| e.to_string())?.project(&project_id)?;
         let target_key = workspace_folders::workspace_path_key(&normalized);
-        let duplicate = workspace_folders::workspace_path_key(&project.path) == target_key
+        let duplicate = workspace_path_matches_key(&project.path, &target_key)
             || project
                 .additional_folders
                 .iter()
-                .any(|f| workspace_folders::workspace_path_key(&f.path) == target_key);
+                .any(|f| workspace_path_matches_key(&f.path, &target_key));
         let mut taken = std::collections::HashSet::new();
         taken.insert(workspace_folders::default_folder_alias(&project.path).to_lowercase());
         for existing in &project.additional_folders {
@@ -4878,11 +4888,11 @@ async fn add_workspace_folder(
                     return Err("Chat folders cannot hold additional workspace folders.".into());
                 }
                 let target_key = workspace_folders::workspace_path_key(&normalized);
-                if workspace_folders::workspace_path_key(&current.path) == target_key
+                if workspace_path_matches_key(&current.path, &target_key)
                     || current
                         .additional_folders
                         .iter()
-                        .any(|f| workspace_folders::workspace_path_key(&f.path) == target_key)
+                        .any(|f| workspace_path_matches_key(&f.path, &target_key))
                 {
                     return Err("This folder is already in this workspace.".into());
                 }
@@ -4934,15 +4944,23 @@ async fn remove_workspace_folder(
         let target_key = workspace_folders::workspace_path_key(&path);
         store.in_transaction_immediate(|| {
             let current = store.project(&project_id)?;
-            if workspace_folders::workspace_path_key(&current.path) == target_key {
+            if workspace_path_matches_key(&current.path, &target_key) {
                 return Err("The primary project folder cannot be removed here. Use Remove project instead.".into());
             }
-            let remaining: Vec<workspace_folders::WorkspaceFolder> = current
-                .additional_folders
-                .into_iter()
-                .filter(|f| workspace_folders::workspace_path_key(&f.path) != target_key)
-                .collect();
-            store.set_project_additional_folders(&project_id, &remaining)
+            let mut removed_keys = vec![target_key.clone()];
+            let mut remaining = Vec::with_capacity(current.additional_folders.len());
+            for folder in current.additional_folders {
+                if workspace_path_matches_key(&folder.path, &target_key) {
+                    removed_keys.push(workspace_folders::workspace_path_key(&folder.path));
+                } else {
+                    remaining.push(folder);
+                }
+            }
+            removed_keys.sort();
+            removed_keys.dedup();
+            let updated = store.set_project_additional_folders(&project_id, &remaining)?;
+            store.delete_project_folder_worktrees(&project_id, &removed_keys)?;
+            Ok(updated)
         })
     })
     .await;
@@ -10139,7 +10157,17 @@ fn create_worktree_task_with_hook(
                     Some(&primary.branch),
                 )?
             } else {
-                store.create_session(&source.project_id, &source.provider, &source.model, &source.mode)?
+                let created = store.create_session(&source.project_id, &source.provider, &source.model, &source.mode)?;
+                if let Some(effort) = source.reasoning_effort.as_deref() {
+                    store
+                        .db
+                        .execute(
+                            "UPDATE sessions SET reasoning_effort=?2 WHERE id=?1",
+                            rusqlite::params![created.id, effort],
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
+                created
             };
             for (base_path, _, wt, _) in &created_worktrees {
                 store.set_session_worktree(
@@ -13854,19 +13882,38 @@ async fn workspace_checkout_id(
     state: State<'_, AppState>,
     project_id: String,
     session_id: Option<String>,
+    root: Option<String>,
 ) -> Result<String> {
     let store = state.store.clone();
-    blocking(move || workspace_checkout_id_from(&store, &project_id, session_id.as_deref())).await
+    blocking(move || {
+        workspace_checkout_id_from_root(
+            &store,
+            &project_id,
+            session_id.as_deref(),
+            root.as_deref(),
+        )
+    })
+    .await
 }
 
+#[cfg(test)]
 fn workspace_checkout_id_from(
     store: &Mutex<Store>,
     project_id: &str,
     session_id: Option<&str>,
 ) -> Result<String> {
+    workspace_checkout_id_from_root(store, project_id, session_id, None)
+}
+
+fn workspace_checkout_id_from_root(
+    store: &Mutex<Store>,
+    project_id: &str,
+    session_id: Option<&str>,
+    requested_root: Option<&str>,
+) -> Result<String> {
     let stored = {
         let store = store.lock().map_err(|e| e.to_string())?;
-        checkout::StoredCheckout::from_store(&store, project_id, session_id)?
+        checkout::StoredCheckout::from_store_for_root(&store, project_id, session_id, requested_root)?
     };
     stored.with_resolved(checkout::checkout_token)
 }
@@ -13895,26 +13942,40 @@ async fn workspace_image(
     project_id: Option<String>,
     session_id: Option<String>,
     path: String,
+    root: Option<String>,
     expected_checkout: Option<String>,
 ) -> Result<String> {
     let store = state.store.clone();
     blocking(move || {
-        workspace_image_from(
+        workspace_image_from_root(
             &store,
             project_id.as_deref(),
             session_id.as_deref(),
             &path,
+            root.as_deref(),
             expected_checkout.as_deref(),
         )
     })
     .await
 }
 
+#[cfg(test)]
 fn workspace_image_from(
     store: &Mutex<Store>,
     project_id: Option<&str>,
     session_id: Option<&str>,
     path: &str,
+    expected_checkout: Option<&str>,
+) -> Result<String> {
+    workspace_image_from_root(store, project_id, session_id, path, None, expected_checkout)
+}
+
+fn workspace_image_from_root(
+    store: &Mutex<Store>,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+    path: &str,
+    requested_root: Option<&str>,
     expected_checkout: Option<&str>,
 ) -> Result<String> {
     let checkout = {
@@ -13937,7 +13998,12 @@ fn workspace_image_from(
         let project_id = project_id
             .or_else(|| session.as_ref().map(|session| session.project_id.as_str()))
             .ok_or("A task is required to show images")?;
-        checkout::StoredCheckout::from_store(&store, project_id, session_id)?
+        checkout::StoredCheckout::from_store_for_root(
+            &store,
+            project_id,
+            session_id,
+            requested_root,
+        )?
     };
     if session_id.is_some() && expected_checkout.is_none_or(|token| token.trim().is_empty()) {
         return Err(checkout::CHECKOUT_CHANGED.into());

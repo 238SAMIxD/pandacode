@@ -228,6 +228,47 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    /// Deletes `session_worktrees` rows for `project_id` matching any normalized key in `folder_keys`.
+    pub(crate) fn delete_project_folder_worktrees(
+        &self,
+        project_id: &str,
+        folder_keys: &[String],
+    ) -> Result<()> {
+        if folder_keys.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .db
+                .prepare_cached(
+                    "SELECT sw.session_id, sw.folder_path
+                     FROM session_worktrees sw
+                     JOIN sessions s ON s.id = sw.session_id
+                     WHERE s.project_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (sid, folder_path) in rows {
+            let key = crate::workspace_folders::workspace_path_key(&folder_path);
+            if folder_keys.iter().any(|target| target == &key) {
+                self.db
+                    .execute(
+                        "DELETE FROM session_worktrees WHERE session_id=?1 AND folder_path=?2",
+                        params![sid, folder_path],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
     /// Copies all `session_worktrees` rows from `source_id` to `target_id`.
     pub fn copy_session_worktrees(&self, source_id: &str, target_id: &str) -> Result<()> {
         for item in self.session_worktrees(source_id)? {

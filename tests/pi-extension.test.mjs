@@ -382,6 +382,14 @@ test('isSafePlanReadTool resolves relative paths strictly against primary cwd ev
       isSafePlanReadTool('grep', { pattern: 'foo' }, base, home, { additionalDirs: [extra] }),
       false,
     );
+    // Additional dir at or above $HOME must be rejected for grep/find/ls even with no glob.
+    for (const tool of ['grep', 'find', 'ls']) {
+      assert.equal(
+        isSafePlanReadTool(tool, { path: base }, primary, home, { additionalDirs: [base] }),
+        false,
+        `${tool} targeting ancestor of home via additionalDirs must be blocked`,
+      );
+    }
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
