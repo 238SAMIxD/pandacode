@@ -192,7 +192,7 @@ impl Store {
         let mut stmt = self
             .db
             .prepare_cached(
-                "SELECT folder_path,worktree_path,worktree_branch FROM session_worktrees WHERE session_id=?1",
+                "SELECT folder_path,worktree_path,worktree_branch FROM session_worktrees WHERE session_id=?1 ORDER BY folder_path",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -240,13 +240,14 @@ impl Store {
         }
         Ok(())
     }
-    /// Returns all `(base_folder_path, worktree_path)` bindings across a project's local sessions.
-    pub fn project_all_worktrees(&self, project_id: &str) -> Result<Vec<(String, String)>> {
+    /// Returns all `(base_folder_path, worktree_path, is_primary)` bindings across a project's local sessions.
+    pub fn project_all_worktrees(&self, project_id: &str) -> Result<Vec<(String, String, bool)>> {
         let primary = self.project(project_id)?.path;
-        let mut out: Vec<(String, String)> = self
+        let primary_key = crate::workspace_folders::workspace_path_key(&primary);
+        let mut out: Vec<(String, String, bool)> = self
             .project_worktrees(project_id)?
             .into_iter()
-            .map(|wt| (primary.clone(), wt))
+            .map(|wt| (primary.clone(), wt, true))
             .collect();
         let mut stmt = self
             .db
@@ -254,14 +255,17 @@ impl Store {
                 "SELECT DISTINCT sw.folder_path, sw.worktree_path
                  FROM session_worktrees sw
                  JOIN sessions s ON s.id = sw.session_id
-                 WHERE s.project_id = ?1 AND s.remote_device IS NULL",
+                 WHERE s.project_id = ?1 AND s.remote_device IS NULL
+                 ORDER BY sw.folder_path, sw.worktree_path",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([project_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
+            let (folder, wt) = row.map_err(|e| e.to_string())?;
+            let is_primary = crate::workspace_folders::workspace_path_key(&folder) == primary_key;
+            out.push((folder, wt, is_primary));
         }
         Ok(out)
     }
@@ -696,7 +700,7 @@ impl Store {
     /// Whether a task can still be converted in place.
     pub fn worktree_attachable(&self, sid: &str) -> Result<bool> {
         let (has_worktree, has_resume, status, empty): (bool, bool, String, bool) = self.session_columns(
-            "SELECT worktree_path IS NOT NULL,resume_id IS NOT NULL,status,NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
+            "SELECT (worktree_path IS NOT NULL OR EXISTS(SELECT 1 FROM session_worktrees WHERE session_id=?1)),resume_id IS NOT NULL,status,NOT EXISTS(SELECT 1 FROM messages WHERE session_id=?1) FROM sessions WHERE id=?1",
             sid,
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )?;

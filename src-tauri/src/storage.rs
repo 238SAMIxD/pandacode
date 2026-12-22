@@ -1035,6 +1035,19 @@ impl Store {
         if path_str == project.path {
             return Ok(project);
         }
+        let old_primary_key = crate::workspace_folders::workspace_path_key(&project.path);
+        let new_primary_key = crate::workspace_folders::workspace_path_key(&path_str);
+        if project.additional_folders.iter().any(|f| {
+            if crate::workspace_folders::workspace_path_key(&f.path) == new_primary_key {
+                return true;
+            }
+            std::fs::canonicalize(&f.path).ok().is_some_and(|canon| {
+                crate::workspace_folders::workspace_path_key(&canon.to_string_lossy())
+                    == new_primary_key
+            })
+        }) {
+            return Err("This folder is already attached to this workspace as an additional folder.".into());
+        }
         let taken: bool = self
             .db
             .query_row(
@@ -1057,6 +1070,36 @@ impl Store {
                 params![project_id, name, path_str],
             )
             .map_err(|e| e.to_string())?;
+        let normalized_new = crate::workspace_folders::normalize_workspace_path(&path_str)
+            .unwrap_or_else(|_| path_str.clone());
+        let matching_worktrees: Vec<(String, String)> = {
+            let mut stmt = self
+                .db
+                .prepare_cached(
+                    "SELECT sw.session_id, sw.folder_path
+                     FROM session_worktrees sw
+                     JOIN sessions s ON s.id = sw.session_id
+                     WHERE s.project_id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([project_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (sid, folder_path) in matching_worktrees {
+            if crate::workspace_folders::workspace_path_key(&folder_path) == old_primary_key {
+                self.db
+                    .execute(
+                        "UPDATE session_worktrees SET folder_path=?3 WHERE session_id=?1 AND folder_path=?2",
+                        params![sid, folder_path, normalized_new],
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         self.project(project_id)
     }
     /// Narrow candidate query for the Running agents dock: only sessions whose SQLite status is

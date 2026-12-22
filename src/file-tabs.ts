@@ -49,7 +49,9 @@ type Deps = {
   call<T>(command: string, args: Record<string, unknown>): Promise<T>;
   /** Attaching only applies to the task shown, so the host decides. */
   canAttach(context: Context): boolean;
-  attach(path: string): void;
+  attach(path: string, root?: string): void;
+  /** Optional root folder alias label shown when two open tabs share the same filename across roots. */
+  rootLabel?(root: string | undefined, context: Context): string | undefined;
   preview(path: string, context: Context): Promise<void>;
   notify(text: string): void;
   report(error: unknown): void;
@@ -108,16 +110,33 @@ export function createFileTabs(deps: Deps) {
     strip.hidden = !entry?.tabs.length;
     view.hidden = !active || !entry?.visible;
     if (!entry?.tabs.length) { strip.innerHTML = ''; view.innerHTML = ''; return; }
-    const tabButton = (id: string, path: string, label: string, glyph: string) => {
+    const rootsByName = new Map<string, Set<string>>();
+    for (const tab of entry.tabs) {
+      const base = name(tab.path);
+      let set = rootsByName.get(base);
+      if (!set) { set = new Set(); rootsByName.set(base, set); }
+      set.add(tab.context.root ?? '');
+    }
+    const tabAlias = (tab: Tab): string | undefined =>
+      (rootsByName.get(name(tab.path))?.size ?? 0) > 1 ? deps.rootLabel?.(tab.context.root, tab.context) : undefined;
+    const tabButton = (id: string, path: string, label: string, title: string, glyph: string) => {
       const selected = entry.active === id;
-      return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(id)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(path)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
+      return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(id)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(title)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
     };
-    strip.innerHTML = entry.tabs.map(tab => tabButton(tabKey(tab.path, tab.context.root), tab.path, name(tab.path) + (dirty(tab) ? ' ●' : ''), fileIcon(name(tab.path), false))).join('');
+    strip.innerHTML = entry.tabs.map(tab => {
+      const alias = tabAlias(tab);
+      const base = name(tab.path);
+      const label = (alias ? `${alias}/` : '') + base + (dirty(tab) ? ' ●' : '');
+      const title = alias ? `${alias}/${tab.path}` : tab.path;
+      return tabButton(tabKey(tab.path, tab.context.root), tab.path, label, title, fileIcon(base, false));
+    }).join('');
     if (!active || !entry.visible) { view.innerHTML = ''; return; }
+    const activeAlias = tabAlias(active);
+    const activeTitle = activeAlias ? `${activeAlias}/${active.path}` : active.path;
     const attach = deps.canAttach(active.context) ? `<button data-file-tab="attach">${icon('attach')} Attach</button>` : '';
     const preview = isPreviewableFile(active.path) ? `<button class="icon-button" data-file-tab="preview" aria-label="Preview in browser" title="Preview in browser">${icon('globe')}</button>` : '';
     const editor = typeof active.content === 'string' ? `<button data-file-tab="save"${active.saving || !dirty(active) ? ' disabled' : ''}>${active.saving ? 'Saving…' : 'Save'}</button><button data-file-tab="discard"${active.saving || !dirty(active) ? ' disabled' : ''}>Discard</button><button data-file-tab="${active.editing ? 'reader' : 'edit'}">${active.editing ? 'Preview' : 'Edit'}</button>` : '';
-    view.innerHTML = `<div class="file-view-header"><span class="file-view-path" title="${escape(active.path)}">${escape(active.path)}</span><div class="file-preview-actions">${editor}${preview}${typeof active.content === 'object' ? '' : `<button class="icon-button" data-file-tab="copy" aria-label="Copy file" title="Copy file">${icon('copy')}</button>`}${attach}</div></div>${active.editing && typeof active.content === 'string' ? '<div class="file-selection-actions"><span data-selection-lines>Select code to ask or fix</span><button data-file-tab="ask" disabled>Ask model</button><button data-file-tab="fix" disabled>Fix selection</button></div><form class="file-selection-form" aria-label="Ask about selected code" hidden><input aria-label="Question about selected code" placeholder="Ask about this code…" maxlength="2000"><button type="submit">Send question</button><button type="button" data-file-tab="cancel-question">Cancel</button><small role="alert" hidden></small></form>' : ''}<div class="file-view-body"></div>`;
+    view.innerHTML = `<div class="file-view-header"><span class="file-view-path" title="${escape(activeTitle)}">${escape(activeTitle)}</span><div class="file-preview-actions">${editor}${preview}${typeof active.content === 'object' ? '' : `<button class="icon-button" data-file-tab="copy" aria-label="Copy file" title="Copy file">${icon('copy')}</button>`}${attach}</div></div>${active.editing && typeof active.content === 'string' ? '<div class="file-selection-actions"><span data-selection-lines>Select code to ask or fix</span><button data-file-tab="ask" disabled>Ask model</button><button data-file-tab="fix" disabled>Fix selection</button></div><form class="file-selection-form" aria-label="Ask about selected code" hidden><input aria-label="Question about selected code" placeholder="Ask about this code…" maxlength="2000"><button type="submit">Send question</button><button type="button" data-file-tab="cancel-question">Cancel</button><small role="alert" hidden></small></form>' : ''}<div class="file-view-body"></div>`;
     const body = view.querySelector<HTMLElement>('.file-view-body')!;
     if (active.error) { body.innerHTML = `<div class="inspector-empty" role="alert">${escape(active.error)}${webMode ? '' : '<button data-file-tab="external">Open in Default App</button>'}</div>`; return; }
     if (active.editing && typeof active.content === 'string') {
@@ -310,7 +329,7 @@ export function createFileTabs(deps: Deps) {
     if (action === 'cancel-question') view.querySelector<HTMLFormElement>('.file-selection-form')!.hidden = true;
     if (action === 'external' && !webMode) void deps.call('open_workspace_file', { ...tab.context, path: tab.path }).catch(deps.report);
     // Attaching is the first step of writing about the file, so focus goes to the prompt beside it.
-    if (action === 'attach') { deps.attach(tab.path); deps.focusConversation(); }
+    if (action === 'attach') { deps.attach(tab.path, tab.context.root); deps.focusConversation(); }
     if (action === 'preview') void deps.preview(tab.path, tab.context).catch(deps.report);
     if (action === 'copy' && typeof tab.content === 'string') void copyToClipboard(tab.draft ?? tab.content).then(() => deps.notify('File copied'), error => { deps.report(error); deps.notify(`Could not copy file: ${error instanceof Error ? error.message : String(error)}`); });
   });

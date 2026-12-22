@@ -66,20 +66,16 @@ pub fn search_files_multi(
     let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
     let alias_filter = trimmed.split_once('/').and_then(|(prefix, rest)| {
         let matched = roots.iter().find(|(_, alias, _)| alias.eq_ignore_ascii_case(prefix))?;
-        Some((matched.0.as_str(), rest.to_owned()))
+        Some((matched.0.as_str(), prefix.to_lowercase(), rest.to_owned()))
     });
 
     let mut ranked_entries: Vec<(u8, bool, String, String, FileEntry)> = Vec::new();
     for (key, alias, path) in roots {
-        if let Some((wanted_key, _)) = &alias_filter {
-            if *wanted_key != key.as_str() {
-                continue;
-            }
-        }
-        let sub_query = alias_filter
-            .as_ref()
-            .map(|(_, rest)| rest.clone())
-            .unwrap_or_else(|| trimmed.to_owned());
+        let (sub_query, require_prefix) = match &alias_filter {
+            Some((wanted_key, _, rest)) if *wanted_key == key.as_str() => (rest.clone(), None),
+            Some((_, prefix_low, _)) => (trimmed.to_owned(), Some(format!("{prefix_low}/"))),
+            None => (trimmed.to_owned(), None),
+        };
         let Ok(matches) = search_files(path, sub_query.clone(), Some(limit)) else {
             continue;
         };
@@ -87,6 +83,13 @@ pub fn search_files_multi(
         for mut entry in matches {
             let name_low = entry.name.to_lowercase();
             let path_low = entry.path.to_lowercase();
+            if let Some(prefix_slash) = &require_prefix {
+                let norm = path_low.replace('\\', "/");
+                let nested = format!("/{prefix_slash}");
+                if !norm.starts_with(prefix_slash.as_str()) && !norm.contains(&nested) {
+                    continue;
+                }
+            }
             let score = if q_low.is_empty() || name_low == q_low {
                 0
             } else if name_low.starts_with(&q_low) {

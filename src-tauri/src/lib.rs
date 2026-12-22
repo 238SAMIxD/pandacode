@@ -4737,7 +4737,7 @@ fn relink_project_in(
     agents: &Agents,
     project_id: &str,
     path: &std::path::Path,
-) -> Result<(Project, Vec<(String, String)>)> {
+) -> Result<(Project, Vec<(String, String, bool)>)> {
     let (path, chats) = Store::prepare_project_relink(path)?;
     let (agents, _mode_gate) = lock_agents_with_mode_gate(agents)?;
     let _store_order =
@@ -4785,7 +4785,7 @@ async fn rename_project(state: State<'_, AppState>, project_id: String, name: St
     blocking(move || store.lock().map_err(|e| e.to_string())?.set_project_display_name(&project_id, &name)).await
 }
 
-fn prepare_additional_folder(raw_path: &str) -> Result<(String, bool, bool)> {
+fn prepare_additional_folder_path(raw_path: &str) -> Result<(PathBuf, String)> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Choose a folder.".into());
@@ -4797,8 +4797,7 @@ fn prepare_additional_folder(raw_path: &str) -> Result<(String, bool, bool)> {
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("Cannot open folder: {e}"))?;
-    let is_dir = canonical.is_dir();
-    if !is_dir {
+    if !canonical.is_dir() {
         return Err("Choose a folder.".into());
     }
     let chats = chats::root();
@@ -4808,8 +4807,7 @@ fn prepare_additional_folder(raw_path: &str) -> Result<(String, bool, bool)> {
     }
     let display = workspace_folders::display_root_path(&canonical);
     let normalized = workspace_folders::normalize_workspace_path(&display)?;
-    let is_git_repo = workspace::is_repository(&canonical).unwrap_or(false);
-    Ok((normalized, is_dir, is_git_repo))
+    Ok((canonical, normalized))
 }
 
 #[tauri::command]
@@ -4817,10 +4815,12 @@ async fn validate_workspace_folder(
     state: State<'_, AppState>,
     project_id: String,
     path: String,
+    attended: Option<bool>,
 ) -> Result<workspace_folders::WorkspaceFolderValidation> {
     let store = state.store.clone();
-    blocking(move || {
-        let (normalized, is_dir, is_git_repo) = prepare_additional_folder(&path)?;
+    blocking_as(unattended(attended), move || {
+        let (canonical, normalized) = prepare_additional_folder_path(&path)?;
+        let is_git_repo = workspace::is_repository(&canonical).unwrap_or(false);
         let project = store.lock().map_err(|e| e.to_string())?.project(&project_id)?;
         let target_key = workspace_folders::workspace_path_key(&normalized);
         let duplicate = workspace_folders::workspace_path_key(&project.path) == target_key
@@ -4846,7 +4846,7 @@ async fn validate_workspace_folder(
         Ok(workspace_folders::WorkspaceFolderValidation {
             path: normalized,
             alias,
-            is_dir,
+            is_dir: true,
             is_git_repo,
             duplicate,
         })
@@ -4863,7 +4863,7 @@ async fn add_workspace_folder(
 ) -> Result<Project> {
     let store = state.store.clone();
     let project = blocking(move || {
-        let (normalized, _, _) = prepare_additional_folder(&path)?;
+        let (_, normalized) = prepare_additional_folder_path(&path)?;
         let requested_alias = match alias.as_deref() {
             Some(a) => workspace_folders::normalize_alias(a)?,
             None => None,
@@ -4876,6 +4876,15 @@ async fn add_workspace_folder(
                 let current = store.project(&project_id)?;
                 if Path::new(&current.path).parent() == Some(&chats) {
                     return Err("Chat folders cannot hold additional workspace folders.".into());
+                }
+                let target_key = workspace_folders::workspace_path_key(&normalized);
+                if workspace_folders::workspace_path_key(&current.path) == target_key
+                    || current
+                        .additional_folders
+                        .iter()
+                        .any(|f| workspace_folders::workspace_path_key(&f.path) == target_key)
+                {
+                    return Err("This folder is already in this workspace.".into());
                 }
                 let mut next = current.additional_folders.clone();
                 next.push(workspace_folders::WorkspaceFolder {
@@ -4954,21 +4963,30 @@ async fn reorder_workspace_folders(
         let store = store.lock().map_err(|e| e.to_string())?;
         store.in_transaction_immediate(|| {
             let current = store.project(&project_id)?;
-            let mut by_key: std::collections::HashMap<String, workspace_folders::WorkspaceFolder> =
-                current
-                    .additional_folders
-                    .into_iter()
-                    .map(|f| (workspace_folders::workspace_path_key(&f.path), f))
-                    .collect();
-            let mut reordered = Vec::with_capacity(by_key.len());
+            let mut slots: Vec<Option<workspace_folders::WorkspaceFolder>> = current
+                .additional_folders
+                .into_iter()
+                .map(Some)
+                .collect();
+            let mut by_key: std::collections::HashMap<String, usize> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, slot)| {
+                    slot.as_ref()
+                        .map(|f| (workspace_folders::workspace_path_key(&f.path), idx))
+                })
+                .collect();
+            let mut reordered = Vec::with_capacity(slots.len());
             for requested in paths {
                 let key = workspace_folders::workspace_path_key(&requested);
-                if let Some(folder) = by_key.remove(&key) {
-                    reordered.push(folder);
+                if let Some(idx) = by_key.remove(&key) {
+                    if let Some(folder) = slots[idx].take() {
+                        reordered.push(folder);
+                    }
                 }
             }
-            // Append any folder omitted from `paths` so reorder never accidentally drops entries.
-            for (_, leftover) in by_key {
+            // Append any folder omitted from `paths` in original order so reorder stays deterministic.
+            for leftover in slots.into_iter().flatten() {
                 reordered.push(leftover);
             }
             let cleaned = workspace_folders::normalize_additional_folders_on(
@@ -5134,9 +5152,9 @@ async fn relink_project(
         let primary_path = project.path.clone();
         let mut by_repo: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
-        for (idx, (folder, wt)) in worktrees.into_iter().enumerate() {
-            // Legacy rows (and rows referencing the moved primary path) repair against the new path.
-            let target = if idx == 0 && folder != primary_path {
+        for (folder, wt, is_primary) in worktrees {
+            // Repair primary worktrees against the new primary path; keep secondary worktrees on their own repo.
+            let target = if is_primary {
                 primary_path.clone()
             } else {
                 folder
@@ -8618,6 +8636,7 @@ async fn start_prepared_run(
     // 2. Inject `<workspace_roots>` into system instructions where supported, otherwise append it
     //    to the outgoing prompt on every turn so all roots stay visible and authorized.
     if workspace_roots.len() > 1 {
+        let is_slash_command = slash_commands::split_command(config.prompt.trim()).is_some();
         config.prompt =
             workspace_folders::resolve_workspace_mentions(&config.prompt, &workspace_roots);
         let roots_block = workspace_folders::format_workspace_roots_block(&workspace_roots);
@@ -8627,7 +8646,7 @@ async fn start_prepared_run(
                     config.instructions.push_str("\n\n");
                 }
                 config.instructions.push_str(&roots_block);
-            } else {
+            } else if !is_slash_command {
                 if !config.prompt.is_empty() {
                     config.prompt.push_str("\n\n");
                 }
@@ -10539,6 +10558,7 @@ fn stored_worktree_paths_for(
             branch: task.worktree_branch,
         });
     }
+    // Secondary-only worktree tasks have `worktree_path = NULL`; `session_worktrees` is sorted by `folder_path`.
     if let Some(extra) = store.session_worktrees(session_id)?.into_iter().next() {
         return Ok(StoredWorktreePaths {
             project_id: task.project_id,
@@ -10559,6 +10579,16 @@ fn reserve_worktree_op(
     session_id: &str,
     busy_error: &str,
 ) -> Result<(WorktreeGuard, StoredWorktreePaths)> {
+    reserve_worktree_op_for(agents, store, session_id, None, busy_error)
+}
+
+fn reserve_worktree_op_for(
+    agents: &Agents,
+    store: &Arc<Mutex<Store>>,
+    session_id: &str,
+    requested_root: Option<&str>,
+    busy_error: &str,
+) -> Result<(WorktreeGuard, StoredWorktreePaths)> {
     let (active, _gate) = lock_agents_with_mode_gate(agents)?;
     if active.contains_key(session_id) {
         return Err(busy_error.into());
@@ -10568,7 +10598,7 @@ fn reserve_worktree_op(
             crate::task_mode_gate::lock_order::Rank::Store,
         );
         let store = store.lock().map_err(|e| e.to_string())?;
-        stored_worktree_paths(&store, session_id)?
+        stored_worktree_paths_for(&store, session_id, requested_root)?
     };
     terminal::refuse_live_harness(session_id)?;
     let mut ops = WORKTREE_OPS.lock().map_err(|e| e.to_string())?;
@@ -10705,35 +10735,30 @@ async fn remove_worktree(
     root: Option<String>,
     attended: Option<bool>,
 ) -> Result<workspace::WorktreeRemoval> {
-    if let Some(selector) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
-            return Err("Stop the agent before removing its worktree.".into());
-        }
-        refuse_worktree_op(&session_id)?;
-        let path = {
-            let store = state.store.lock().map_err(|e| e.to_string())?;
-            stored_worktree_paths_for(&store, &session_id, Some(selector))?.path
-        };
-        providers::end_lingering_in(&path).await;
-        let store = state.store.clone();
-        let selector = selector.to_owned();
-        let del = delete_branch.unwrap_or(false);
-        let removed = blocking_as(unattended(attended), move || {
-            let _worktree_op = reserve_worktree_id(&session_id)?;
-            let StoredWorktreePaths { main, path, branch, .. } = {
-                let store = store.lock().map_err(|e| e.to_string())?;
-                stored_worktree_paths_for(&store, &session_id, Some(&selector))?
-            };
-            let main = checkout::open_checkout_dir(std::path::Path::new(&main.0))?
-                .canonical_path()
-                .to_owned();
-            workspace::remove_worktree_for(&main, &path, branch.as_deref(), del, workspace::Trust::Desktop)
-        })
+    let requested_root = root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(selector) = requested_root {
+        return remove_task_worktree_for(
+            &state,
+            session_id,
+            delete_branch.unwrap_or(false),
+            Some(selector),
+            workspace::Trust::Desktop,
+            unattended(attended),
+        )
         .await;
-        skill_manager::projects_changed();
-        return removed;
     }
-    remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended)).await
+    remove_task_worktree(
+        &state,
+        session_id,
+        delete_branch.unwrap_or(false),
+        workspace::Trust::Desktop,
+        unattended(attended),
+    )
+    .await
 }
 
 /// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`]; an
@@ -10745,11 +10770,29 @@ pub(crate) async fn remove_task_worktree(
     trust: workspace::Trust,
     unattended: bool,
 ) -> Result<workspace::WorktreeRemoval> {
+    remove_task_worktree_for(state, session_id, delete_branch, None, trust, unattended).await
+}
+
+async fn remove_task_worktree_for(
+    state: &AppState,
+    session_id: String,
+    delete_branch: bool,
+    requested_root: Option<String>,
+    trust: workspace::Trust,
+    unattended: bool,
+) -> Result<workspace::WorktreeRemoval> {
     if lock_agents(&state.agents).map_err(|e| e.to_string())?.contains_key(&session_id) {
         return Err("Stop the agent before removing its worktree.".into());
     }
     refuse_worktree_op(&session_id)?;
-    let (_, path, _) = worktree_paths(&state.store, &session_id)?;
+    let path = {
+        let StoredWorktreePaths { main, path, .. } = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            stored_worktree_paths_for(&store, &session_id, requested_root.as_deref())?
+        };
+        let _ = checkout::open_checkout_dir(std::path::Path::new(&main.0))?;
+        path
+    };
     // A lingering agent's working directory would block the removal on Windows.
     providers::end_lingering_in(&path).await;
     let agents = state.agents.clone();
@@ -10761,10 +10804,11 @@ pub(crate) async fn remove_task_worktree(
             StoredWorktreePaths {
                 main, path, branch, ..
             },
-        ) = reserve_worktree_op(
+        ) = reserve_worktree_op_for(
             &agents,
             &store,
             &session_id,
+            requested_root.as_deref(),
             "Stop the agent before removing its worktree.",
         )?;
         let main = checkout::open_checkout_dir(std::path::Path::new(&main.0))?
@@ -10791,30 +10835,20 @@ async fn recreate_worktree(state: State<'_, AppState>, session_id: String, root:
     let store = state.store.clone();
     let agents = state.agents.clone();
     blocking_as(unattended(attended), move || {
-        let _worktree_guard = if root.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-            let (active, _gate) = lock_agents_with_mode_gate(&agents)?;
-            if active.contains_key(&session_id) {
-                return Err("Stop the agent before recreating its worktree.".into());
-            }
-            terminal::refuse_live_harness(&session_id)?;
-            let mut ops = WORKTREE_OPS.lock().map_err(|e| e.to_string())?;
-            if !ops.insert(session_id.clone()) {
-                return Err("Wait for the worktree change on this task to finish.".into());
-            }
-            WorktreeGuard(session_id.clone())
-        } else {
-            let (guard, _) = reserve_worktree_op(
-                &agents,
-                &store,
-                &session_id,
-                "Stop the agent before recreating its worktree.",
-            )?;
-            guard
-        };
-        let StoredWorktreePaths { main, path, branch, .. } = {
-            let store = store.lock().map_err(|e| e.to_string())?;
-            stored_worktree_paths_for(&store, &session_id, root.as_deref())?
-        };
+        let requested_root = root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (
+            _worktree_guard,
+            StoredWorktreePaths { main, path, branch, .. },
+        ) = reserve_worktree_op_for(
+            &agents,
+            &store,
+            &session_id,
+            requested_root,
+            "Stop the agent before recreating its worktree.",
+        )?;
         let main = Store::resolve_workspace_paths(main)?;
         workspace::recreate_worktree(&main, &path, branch.as_deref())?;
         skill_manager::projects_changed();
@@ -11569,17 +11603,61 @@ async fn git_switch_branch(
         let store = state.store.clone();
         let selector = selector.to_owned();
         return blocking_as(unattended(attended), move || {
-            let (base, worktree) = {
+            let expected_base = {
                 let store = store.lock().map_err(|error| error.to_string())?;
-                store.workspace_paths_for_root(&project_id, session_id.as_deref(), Some(&selector))?
+                if let Some(id) = session_id.as_deref() {
+                    if checkout::task_has_cloud_record(&store, id)? {
+                        return Err(
+                            "This task runs on a cloud machine; its files are not on this computer."
+                                .into(),
+                        );
+                    }
+                }
+                let (base, worktree) = store.workspace_paths_for_root(
+                    &project_id,
+                    session_id.as_deref(),
+                    Some(&selector),
+                )?;
+                if worktree.is_some() {
+                    return Err(
+                        "This folder works in its own worktree; its branch stays as it is.".into(),
+                    );
+                }
+                base
             };
-            if worktree.is_some() {
-                return Err(
-                    "This folder works in its own worktree; its branch stays as it is.".into(),
-                );
-            }
-            let dir = storage::resolve_workspace_root(base, None)?;
-            workspace::git_switch(&dir, &branch, workspace::Trust::Desktop)
+            checkout::with_any_mount(|| {
+                checkout::open_checkout_dir(&expected_base)
+                    .map_err(|_| "Project folder is unavailable.")?;
+                let dir = expected_base.as_path();
+                let expected = checkout::checkout_token(dir)?;
+                checkout::with_expected_checkout_lock(dir, Some(&expected), || {
+                    {
+                        let _assignment = crate::task_mode_gate::read();
+                        let store = store.lock().map_err(|_| checkout::CHECKOUT_CHANGED)?;
+                        if let Some(id) = session_id.as_deref() {
+                            if checkout::task_has_cloud_record(&store, id)
+                                .map_err(|_| checkout::CHECKOUT_CHANGED)?
+                            {
+                                return Err(checkout::CHECKOUT_CHANGED.into());
+                            }
+                        }
+                        let (cur_base, cur_wt) = store
+                            .workspace_paths_for_root(
+                                &project_id,
+                                session_id.as_deref(),
+                                Some(&selector),
+                            )
+                            .map_err(|_| checkout::CHECKOUT_CHANGED)?;
+                        if cur_wt.is_some() || cur_base != expected_base {
+                            return Err(checkout::CHECKOUT_CHANGED.into());
+                        }
+                    }
+                    design::with_recovered_design(dir, || {
+                        checkout::recheck_live_checkout(dir, &expected)?;
+                        workspace::git_switch(dir, &branch, workspace::Trust::Desktop)
+                    })
+                })
+            })
         })
         .await;
     }

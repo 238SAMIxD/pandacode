@@ -87,6 +87,11 @@ pub fn search_text_multi(
                         truncated = true;
                         break;
                     }
+                    let remaining = MAX_MATCHES - total;
+                    if file.matches.len() > remaining {
+                        file.matches.truncate(remaining);
+                        truncated = true;
+                    }
                     total += file.matches.len();
                     file.root = Some(key.clone());
                     file.root_alias = Some(alias.clone());

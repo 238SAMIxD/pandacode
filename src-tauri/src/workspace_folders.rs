@@ -419,6 +419,20 @@ pub fn join_root_relative(root: &Path, relative: &str) -> Option<PathBuf> {
     }
 }
 
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Formats a structured `<workspace_roots>` block listing every active root path (using each
 /// session's isolated worktree path when active for that Git root).
 pub fn format_workspace_roots_block(roots: &[ResolvedRoot]) -> String {
@@ -429,16 +443,15 @@ pub fn format_workspace_roots_block(roots: &[ResolvedRoot]) -> String {
     out.push_str("This project spans multiple independent workspace root folders. You are authorized to read and write within all of the directories listed below:\n");
     for root in roots {
         let role = if root.is_primary { "primary" } else { "additional" };
-        let path_text = display_root_path(&root.path);
+        let alias = escape_xml_attr(&root.alias);
+        let path_text = escape_xml_attr(&display_root_path(&root.path));
         if root.is_worktree {
             out.push_str(&format!(
-                "- alias=\"{}\" role=\"{role}\" worktree=\"true\" path=\"{path_text}\"\n",
-                root.alias
+                "- alias=\"{alias}\" role=\"{role}\" worktree=\"true\" path=\"{path_text}\"\n"
             ));
         } else {
             out.push_str(&format!(
-                "- alias=\"{}\" role=\"{role}\" path=\"{path_text}\"\n",
-                root.alias
+                "- alias=\"{alias}\" role=\"{role}\" path=\"{path_text}\"\n"
             ));
         }
     }
@@ -851,6 +864,110 @@ mod tests {
         let expanded = resolve_workspace_mentions("Edit @frontend/src/App.tsx, @api/main.rs, and @docs/README.md", &wt_roots);
         assert!(expanded.contains(&wt_primary.join("src/App.tsx").to_string_lossy().into_owned()));
         assert!(expanded.contains(&wt_secondary.join("main.rs").to_string_lossy().into_owned()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relink_worktree_tagging_attachability_escaping_and_multi_search_regressions() {
+        let dir = std::env::temp_dir().join(format!("pandacode-mf-reg-{}", crate::storage::id()));
+        let primary = dir.join("primary");
+        let moved_primary = dir.join("primary-moved");
+        let secondary = dir.join("docs");
+        let wt1 = dir.join("wt-p1");
+        let wt2 = dir.join("wt-p2");
+        let wt_sec = dir.join("wt-sec");
+        for p in [&primary, &moved_primary, &secondary, &wt1, &wt2, &wt_sec] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Create a subdirectory named `docs/` inside `primary` to test alias-prefix shadowing.
+        std::fs::create_dir_all(primary.join("docs")).unwrap();
+        std::fs::write(primary.join("docs/guide.md"), "needle\n".repeat(1200)).unwrap();
+        std::fs::write(secondary.join("notes.md"), "needle\n".repeat(1200)).unwrap();
+
+        let store = crate::storage::Store::open(&dir.join("db.sqlite")).unwrap();
+        let project = store.add_project(&primary).unwrap();
+        store
+            .set_project_additional_folders(
+                &project.id,
+                &[WorkspaceFolder {
+                    path: secondary.to_string_lossy().into_owned(),
+                    alias: None,
+                }],
+            )
+            .unwrap();
+        let s1 = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let s2 = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        let s_sec_only = store.create_session(&project.id, "codex", "default", "ask").unwrap();
+        store.set_session_worktree(&s1.id, &project.path, &wt1.to_string_lossy(), Some("b1")).unwrap();
+        store.set_session_worktree(&s2.id, &project.path, &wt2.to_string_lossy(), Some("b2")).unwrap();
+        store
+            .set_session_worktree(&s_sec_only.id, &secondary.to_string_lossy(), &wt_sec.to_string_lossy(), Some("bs"))
+            .unwrap();
+
+        // Secondary-only worktree task is no longer attachable even with sessions.worktree_path = NULL.
+        assert!(!store.worktree_attachable(&s_sec_only.id).unwrap());
+
+        // project_all_worktrees accurately flags both primary worktrees and keeps secondary distinct.
+        let all_wts = store.project_all_worktrees(&project.id).unwrap();
+        assert_eq!(all_wts.iter().filter(|(_, _, is_primary)| *is_primary).count(), 2);
+        assert_eq!(all_wts.iter().filter(|(_, _, is_primary)| !*is_primary).count(), 1);
+
+        // Relinking onto an existing additional folder is rejected.
+        let chats = dir.join("chats");
+        let sec_canon = secondary.canonicalize().unwrap();
+        assert!(store.relink_canonical_project(&project.id, &sec_canon, &chats).is_err());
+
+        // Relinking primary updates matching session_worktrees.folder_path rows.
+        let moved_canon = moved_primary.canonicalize().unwrap();
+        let relinked = store.relink_canonical_project(&project.id, &moved_canon, &chats).unwrap();
+        let expected_key = workspace_path_key(&relinked.path);
+        for sid in [&s1.id, &s2.id] {
+            let rows = store.session_worktrees(sid).unwrap();
+            assert_eq!(workspace_path_key(&rows[0].folder_path), expected_key);
+        }
+        assert_eq!(
+            workspace_path_key(&store.session_worktrees(&s_sec_only.id).unwrap()[0].folder_path),
+            workspace_path_key(&secondary.to_string_lossy())
+        );
+
+        // format_workspace_roots_block escapes XML attribute metacharacters.
+        let block = format_workspace_roots_block(&[
+            ResolvedRoot {
+                key: "/a".into(),
+                alias: "a&b".into(),
+                path: PathBuf::from("/work/a\"<b&c>"),
+                base_path: PathBuf::from("/work/a\"<b&c>"),
+                is_primary: true,
+                is_worktree: false,
+                worktree_branch: None,
+            },
+            ResolvedRoot {
+                key: "/b".into(),
+                alias: "b".into(),
+                path: PathBuf::from("/work/b"),
+                base_path: PathBuf::from("/work/b"),
+                is_primary: false,
+                is_worktree: false,
+                worktree_branch: None,
+            },
+        ]);
+        assert!(block.contains("alias=\"a&amp;b\""));
+        assert!(block.contains("path=\"/work/a&quot;&lt;b&amp;c&gt;\""));
+
+        // search_files_multi still surfaces primary/docs/guide.md when another root is aliased `docs`.
+        let roots = vec![
+            (primary.to_string_lossy().into_owned(), "primary".into(), primary.clone()),
+            (secondary.to_string_lossy().into_owned(), "docs".into(), secondary.clone()),
+        ];
+        let hits = crate::workspace::search_files_multi(&roots, "docs/guide".into(), Some(20)).unwrap();
+        assert!(hits.iter().any(|e| e.root_alias.as_deref() == Some("primary") && e.path == "docs/guide.md"));
+
+        // search_text_multi caps total matches at MAX_MATCHES (2000).
+        let text_hits = crate::workspace::search_text_multi(&roots, "needle".into(), false, false, false).unwrap();
+        let total_matches: usize = text_hits.files.iter().map(|f| f.matches.len()).sum();
+        assert_eq!(total_matches, 2000);
+        assert!(text_hits.truncated);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -564,6 +564,17 @@ fn apply_opencode_plan_host_tools(
     }
 }
 
+fn escape_glob_literal(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn opencode_external_dir_policy(additional_dirs: &[PathBuf], fallback: &str) -> Value {
     let mut rules = serde_json::Map::new();
     rules.insert("*".into(), json!(fallback));
@@ -573,9 +584,10 @@ fn opencode_external_dir_policy(additional_dirs: &[PathBuf], fallback: &str) -> 
         if trimmed.is_empty() {
             continue;
         }
-        rules.insert(trimmed.to_owned(), json!("allow"));
-        // Use forward-slash glob suffix on POSIX and Windows-friendly pattern for subtree reads/edits.
-        let glob_base = trimmed.replace('\\', "/");
+        // Use forward-slash glob suffix on POSIX and Windows-friendly pattern for subtree reads/edits,
+        // escaping glob metacharacters so folder names containing `*`, `?`, `[`, `]`, or `{` stay exact.
+        let glob_base = escape_glob_literal(&trimmed.replace('\\', "/"));
+        rules.insert(glob_base.clone(), json!("allow"));
         rules.insert(format!("{glob_base}/**"), json!("allow"));
     }
     Value::Object(rules)
@@ -1597,18 +1609,15 @@ impl Protocol {
             .map(|entry| entry.locations.as_slice())
             .filter(|locations| !locations.is_empty());
         let policy = self.plan_read_policy();
-        std::iter::once(&self.config.cwd)
-            .chain(self.config.additional_dirs.iter())
-            .any(|root| {
-                super::plan_reads::acp_plan_read_only_with_policy(
-                    kind,
-                    tool,
-                    cached_input,
-                    cached_locations,
-                    root,
-                    policy,
-                )
-            })
+        super::plan_reads::acp_plan_read_only_with_policy_and_dirs(
+            kind,
+            tool,
+            cached_input,
+            cached_locations,
+            &self.config.cwd,
+            &self.config.additional_dirs,
+            policy,
+        )
     }
 
     fn acp_plan_reject(

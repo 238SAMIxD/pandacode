@@ -4428,16 +4428,13 @@ impl Protocol {
                         // and approvals; mutating non-design host tools stay on approval.
                         step.write.push(json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":{"behavior":"allow","updatedInput":value["request"]["input"]}}}));
                     } else if self.config.mode == "plan"
-                        && std::iter::once(&self.config.cwd)
-                            .chain(self.config.additional_dirs.iter())
-                            .any(|root| {
-                                plan_reads::plan_read_only_with_policy(
-                                    &name,
-                                    &value["request"]["input"],
-                                    root,
-                                    self.plan_read_policy(),
-                                )
-                            })
+                        && plan_reads::plan_read_only_with_policy_and_dirs(
+                            &name,
+                            &value["request"]["input"],
+                            &self.config.cwd,
+                            &self.config.additional_dirs,
+                            self.plan_read_policy(),
+                        )
                     {
                         // Plan mode investigates: interactive sessions run safe reads and
                         // web lookups; unattended workers and Design-only leads stay
@@ -8850,6 +8847,23 @@ echo --include-hook-events
         ))
         .unwrap();
         assert_eq!(full_cfg["permission"], json!({"*": "allow"}));
+
+        // Glob metacharacters in POSIX folder names are escaped in external_directory rules.
+        let meta_cfg: Value = serde_json::from_str(&acp::configuration_with_tools_and_dirs(
+            "ask",
+            false,
+            &[],
+            &[PathBuf::from("/work/repo*[1]?{a}")],
+        ))
+        .unwrap();
+        assert_eq!(
+            meta_cfg["permission"]["external_directory"][r"/work/repo\*\[1\]\?\{a\}"],
+            json!("allow")
+        );
+        assert_eq!(
+            meta_cfg["permission"]["external_directory"][r"/work/repo\*\[1\]\?\{a\}/**"],
+            json!("allow")
+        );
     }
 
     #[test]

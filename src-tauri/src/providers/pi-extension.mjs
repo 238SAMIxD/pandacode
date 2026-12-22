@@ -244,7 +244,7 @@ export function isSafePlanReadTool(
   input,
   cwd,
   homeDir = os.homedir(),
-  { platform = process.platform, fsOps = fs } = {},
+  { platform = process.platform, fsOps = fs, additionalDirs = [] } = {},
 ) {
   if (!READ_TOOLS.has(toolName)) return false;
   if (typeof cwd !== 'string' || cwd.length === 0) return false;
@@ -276,6 +276,23 @@ export function isSafePlanReadTool(
       : normalizeMacPrivateTmp(cwdResolved.parts);
     if (startsWithParts(homeParts, cwdNormParts)) return false;
   }
+
+  const allowedRoots = [cwdResolved];
+  if (Array.isArray(additionalDirs)) {
+    for (const dir of additionalDirs) {
+      if (typeof dir !== 'string' || dir.length === 0) continue;
+      let dirReal;
+      try {
+        dirReal = canonicalizePath(dir, platform, fsOps);
+      } catch {
+        continue;
+      }
+      const dirResolved = parseAbsoluteRaw(dirReal);
+      if (!dirResolved || !isSafeResolved(dirResolved, homeParts)) continue;
+      allowedRoots.push(dirResolved);
+    }
+  }
+  const withinAnyRoot = target => allowedRoots.some(root => isWithinCwd(target, root));
 
   let args = input;
   if (args === undefined || args === null) {
@@ -343,7 +360,7 @@ export function isSafePlanReadTool(
   for (const raw of rawPaths) {
     const resolved = resolveComponentWise(raw, cwdResolved, homeReal, env);
     if (!resolved) return false;
-    if (!isWithinCwd(resolved, cwdResolved) || !isSafeResolved(resolved, homeParts)) return false;
+    if (!withinAnyRoot(resolved) || !isSafeResolved(resolved, homeParts)) return false;
     searchRoots.push(resolved);
   }
 
@@ -360,8 +377,8 @@ export function isSafePlanReadTool(
       }
       const staticResolved = { drive: resolved.drive, parts: staticParts };
       if (
-        !isWithinCwd(resolved, cwdResolved)
-        || !isWithinCwd(staticResolved, cwdResolved)
+        !withinAnyRoot(resolved)
+        || !withinAnyRoot(staticResolved)
         || !isSafeResolved(resolved, homeParts)
         || !isSafeResolved(staticResolved, homeParts)
       ) {
@@ -418,8 +435,8 @@ export default async function (pi) {
     if (app && (PLAN_APP_TOOLS.has(event.toolName) || DESIGN_APP_TOOLS.has(event.toolName))) return;
     if (READ_TOOLS.has(event.toolName)) {
       if (config.mode !== 'plan') return;
-      const allowedRoots = [config.cwd, ...(Array.isArray(config.additionalDirs) ? config.additionalDirs : [])];
-      if (allowedRoots.some(root => isSafePlanReadTool(event.toolName, event.input, root))) return;
+      const additionalDirs = Array.isArray(config.additionalDirs) ? config.additionalDirs : [];
+      if (isSafePlanReadTool(event.toolName, event.input, config.cwd, undefined, { additionalDirs })) return;
       return { block: true, reason: 'This tool target is unavailable in Plan mode.' };
     }
     if (config.mode === 'plan') return { block: true, reason: 'This tool is unavailable in Plan mode.' };

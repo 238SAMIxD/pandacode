@@ -17,15 +17,39 @@ export function normalizeProjectDisplayName(raw: string): string | null {
   return name;
 }
 
+const MAX_WORKSPACE_ALIAS = 48;
+
+/** Normalizes a workspace root path into a comparison key matching Rust's `workspace_path_key_on`. */
+export function workspaceRootKey(raw: string): string {
+  const trimmed = raw.trim();
+  const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed);
+  if (isWin) {
+    let stripped = trimmed;
+    if (/^\\\\\?\\UNC\\/i.test(stripped)) stripped = `\\\\${stripped.slice(8)}`;
+    else if (/^\\\\\?\\/.test(stripped)) stripped = stripped.slice(4);
+    let win = stripped.replace(/\//g, '\\');
+    if (/^[A-Za-z]:$/.test(win)) win = `${win[0].toUpperCase()}:\\`;
+    else if (/^[A-Za-z]:\\/.test(win)) {
+      const rest = win.slice(3).replace(/\\+$/, '');
+      win = rest ? `${win[0].toUpperCase()}:\\${rest}` : `${win[0].toUpperCase()}:\\`;
+    } else {
+      win = win.replace(/\\+$/, '');
+    }
+    return win.toLowerCase();
+  }
+  const clean = trimmed.replace(/\/+$/, '');
+  return clean || '/';
+}
+
 /** Derives a safe default alias from either a POSIX or Windows path. */
 export function defaultFolderAlias(path: string): string {
   const trimmed = path.trim();
   const isWin = /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed);
-  const parts = (isWin ? trimmed.replace(/^\\\\\?\\/, '').split('\\') : trimmed.split('/')).filter(Boolean);
+  const parts = (isWin ? trimmed.replace(/^\\\\\?\\/, '').split(/[\\/]/) : trimmed.split('/')).filter(Boolean);
   let last = parts.at(-1) ?? trimmed;
   if (/^[A-Za-z]:$/.test(last)) last = last[0].toLowerCase();
-  const clean = last.replace(/[\u0000-\u001f\u007f-\u009f\s/\\@"'“”()[\]{},;]/g, '-').replace(/^[-.]+|[-.]+$/g, '').slice(0, 48);
-  return clean || 'folder';
+  const clean = last.replace(/[\u0000-\u001f\u007f-\u009f\s/\\@"'“”()[\]{},;]/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  return [...clean].slice(0, MAX_WORKSPACE_ALIAS).join('') || 'folder';
 }
 
 export interface ProjectRootInfo { key: string; alias: string; path: string; isPrimary: boolean; }
@@ -35,13 +59,19 @@ export function projectRoots(project: Pick<Project, 'path' | 'additionalFolders'
   if (!project) return [];
   const taken = new Set<string>();
   const unique = (desired: string): string => {
-    const base = desired.trim() || 'folder';
+    const base = [...(desired.trim() || 'folder')].slice(0, MAX_WORKSPACE_ALIAS).join('');
     if (!taken.has(base.toLowerCase())) { taken.add(base.toLowerCase()); return base; }
     let i = 2;
-    while (taken.has(`${base}-${i}`.toLowerCase())) i++;
-    const next = `${base}-${i}`;
-    taken.add(next.toLowerCase());
-    return next;
+    while (true) {
+      const suffix = `-${i}`;
+      const stem = [...base].slice(0, Math.max(0, MAX_WORKSPACE_ALIAS - suffix.length)).join('');
+      const next = `${stem}${suffix}`;
+      if (!taken.has(next.toLowerCase())) {
+        taken.add(next.toLowerCase());
+        return next;
+      }
+      i++;
+    }
   };
   const out: ProjectRootInfo[] = [{
     key: project.path,

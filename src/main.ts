@@ -188,7 +188,7 @@ import { NEW_TASK_DRAFT, PersistedDrafts, browserDraftTimer, flushDraftsOnLeave,
 import { mountTextUndo } from './text-undo';
 import { forgetProjectIcon, projectIconHtml } from './project-icons';
 import './token-saver.css';
-import { projectRoots, projectTitle } from './project-title';
+import { projectRoots, projectTitle, workspaceRootKey } from './project-title';
 import { councilNotice } from './council';
 // design-mode-panel.ts and design-mode.ts load lazily via createLazyDesignMode.
 // No CSS of its own (architect.css arrives with ./architect): safe in the always-loaded bundle.
@@ -1088,7 +1088,7 @@ const { createAgentInput, readAgentImageCheckout } = createLazyAgentInput(report
 const fileTabs = createLazyFileTabs({
   call: async <T>(command: string, args?: Record<string, unknown>) => {
     if (typeof args?.path === 'string'
-      && (!args.root || args.root === project()?.path)
+      && (typeof args.root !== 'string' || isPrimaryRoot(args.root, projectOf(typeof args.projectId === 'string' ? args.projectId : undefined) ?? project()))
       && args.path.replace(/\\/g, '/').replace(/^(?:\.\/+)+/, '').replace(/\/+$/, '') === 'DESIGN.md'
       && (command === 'workspace_file_stamp' || command === 'read_file' || command === 'write_workspace_file')) {
       const { projectId, sessionId } = args;
@@ -1122,7 +1122,15 @@ const fileTabs = createLazyFileTabs({
     return call<T>(command, { ...args, expectedCheckout });
   },
   canAttach: context => Boolean(state.sessionId) && (context.sessionId === state.sessionId || (!context.sessionId && isPendingDraft(state.sessionId))),
-  attach: path => attachFile(path),
+  attach: (path, root) => attachFile(path, root),
+  rootLabel: (root, context) => {
+    const p = projectOf(context.projectId);
+    if (!p?.additionalFolders?.length) return undefined;
+    const roots = projectRoots(p);
+    if (!root) return roots.find(r => r.isPrimary)?.alias;
+    const key = workspaceRootKey(root);
+    return roots.find(r => workspaceRootKey(r.key) === key)?.alias;
+  },
   preview: (path, context) => previewFile(path, context),
   notify: text => notify(text),
   report: error => report(error),
@@ -2156,7 +2164,41 @@ window.addEventListener('pagehide', () => {
 function projectOf(id?: string | null): Project | undefined { return state.projects.find(p => p.id === id); }
 function project(): Project | undefined { return projectOf(state.projectId); }
 function workspaceContext(s = session()): { projectId: string; sessionId?: string; root?: string } { return { projectId: s?.projectId ?? state.projectId, ...(s && !isPendingDraft(s.id) ? { sessionId: s.id } : {}) }; }
-function workspaceKey(): string { return `${state.projectId}:${session()?.worktreePath ?? ''}`; }
+function isPrimaryRoot(root?: string, p = project()): boolean {
+  if (!root) return true;
+  if (!p) return false;
+  return workspaceRootKey(root) === workspaceRootKey(p.path);
+}
+function canonicalFileContext(context: { projectId: string; sessionId?: string; root?: string }): { projectId: string; sessionId?: string; root?: string } {
+  const p = projectOf(context.projectId);
+  if (!context.root || (p && workspaceRootKey(context.root) === workspaceRootKey(p.path))) {
+    const { root: _drop, ...rest } = context;
+    return rest;
+  }
+  return context;
+}
+function parseAttachedFile(s: Session, raw: string): { path: string; root?: string; label: string } {
+  const p = projectOf(s.projectId);
+  if (raw.startsWith('@') && p?.additionalFolders?.length) {
+    const slash = raw.indexOf('/', 1);
+    if (slash > 1) {
+      const alias = raw.slice(1, slash);
+      const matched = projectRoots(p).find(r => !r.isPrimary && r.alias.toLowerCase() === alias.toLowerCase());
+      if (matched) {
+        const rel = raw.slice(slash + 1);
+        return { path: rel, root: matched.key, label: `${matched.alias}/${rel.split('/').pop() ?? rel}` };
+      }
+    }
+  }
+  return { path: raw, label: raw.split('/').pop() ?? raw };
+}
+function workspaceKey(): string {
+  const s = session(), p = project();
+  if (p?.additionalFolders?.length && s && !isPendingDraft(s.id)) {
+    return `${state.projectId}:${s.id}:${s.worktreePath ?? ''}`;
+  }
+  return `${state.projectId}:${s?.worktreePath ?? ''}`;
+}
 /** PDFs and images open in a file tab like other documents; the tab still offers the browser preview. */
 const OPENS_IN_TAB = /\.(?:pdf|png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 function workspacePath(task = session()): string {
@@ -5250,7 +5292,10 @@ function updateWorkTimer(): void {
 // keeps the prompt's focus and caret when something is pasted or dropped mid-sentence.
 function attachmentBar(s: Session): string {
   const boardItems = (state.moodboardAttachments.get(s.id) ?? []).filter(item => item.projectId === s.projectId);
-  return state.attachments.map(path => `<span>${icon('file')}${escape(path.split('/').pop())}<button type="button" data-action="detach" data-path="${escape(path)}" aria-label="Remove ${escape(path)}">${icon('close')}</button></span>`).join('')
+  return state.attachments.map(token => {
+    const label = parseAttachedFile(s, token).label;
+    return `<span title="${escape(token)}">${icon('file')}${escape(label)}<button type="button" data-action="detach" data-path="${escape(token)}" aria-label="Remove ${escape(token)}">${icon('close')}</button></span>`;
+  }).join('')
     + boardItems.map(item => `<span>${icon('images')}${escape(item.name)}<button type="button" data-action="detach-moodboard" data-id="${escape(item.id)}" aria-label="Remove moodboard ${escape(item.name)}">${icon('close')}</button></span>`).join('')
     + attachments.chips(s.id);
 }
@@ -7311,7 +7356,7 @@ async function addWorkspaceFolder(id: string): Promise<Project | null> {
   if (!p || isChatProject(p)) return null;
   const picked = await chooseFolder(`Add folder to "${projectTitle(p)}" workspace`);
   if (!picked) return null;
-  const validation = await call<WorkspaceFolderValidation>('validate_workspace_folder', { projectId: id, path: picked });
+  const validation = await call<WorkspaceFolderValidation>('validate_workspace_folder', { projectId: id, path: picked, attended: true });
   if (validation.duplicate) { notify('That folder is already in this workspace.'); return p; }
   const updated = await call<Project>('add_workspace_folder', { projectId: id, path: validation.path });
   state.projects = await call<Project[]>('list_projects');
@@ -7325,9 +7370,18 @@ async function addWorkspaceFolder(id: string): Promise<Project | null> {
 async function removeWorkspaceFolder(id: string, folderPath: string): Promise<Project> {
   const updated = await call<Project>('remove_workspace_folder', { projectId: id, path: folderPath });
   state.projects = await call<Project[]>('list_projects');
+  const removedKey = workspaceRootKey(folderPath);
   state.openRootFolders.delete(folderPath);
   state.rootFiles.delete(folderPath);
-  if (state.selectedRepoRoot === folderPath) state.selectedRepoRoot = updated.path;
+  for (const key of [...state.openFolders]) {
+    const { root } = splitFolderKey(key);
+    if (root && workspaceRootKey(root) === removedKey) state.openFolders.delete(key);
+  }
+  for (const key of [...state.folderFiles.keys()]) {
+    const { root } = splitFolderKey(key);
+    if (root && workspaceRootKey(root) === removedKey) state.folderFiles.delete(key);
+  }
+  if (state.selectedRepoRoot && workspaceRootKey(state.selectedRepoRoot) === removedKey) state.selectedRepoRoot = updated.path;
   renderNavigation(); renderHeader();
   if (state.projectId === id) await refreshInspector();
   notify('Removed folder from workspace');
@@ -7814,14 +7868,16 @@ async function limitAction(action: string, element: HTMLElement): Promise<void> 
 }
 /** A project file's text as it is here. A task on another computer has no checkout here, so its
  * files are read from this computer's copy of the project, which the host cloned the same repo of. */
-async function projectFileText(s: Session, path: string): Promise<string> {
-  if (!s.remoteDevice) return call<string>('read_file', { ...workspaceContext(s), path });
-  try { return await call<string>('read_file', { projectId: s.projectId, path }); }
-  catch { throw new Error(`${path} can’t be read on this computer, so it can’t go to ${s.remoteDevice.name}. Remove it, or paste the part you need.`); }
+async function projectFileText(s: Session, raw: string): Promise<string> {
+  const { path, root } = parseAttachedFile(s, raw);
+  const rootArg = root ? { root } : {};
+  if (!s.remoteDevice) return call<string>('read_file', { ...workspaceContext(s), ...rootArg, path });
+  try { return await call<string>('read_file', { projectId: s.projectId, ...rootArg, path }); }
+  catch { throw new Error(`${raw} can’t be read on this computer, so it can’t go to ${s.remoteDevice.name}. Remove it, or paste the part you need.`); }
 }
-async function fileContext(s: Session, path: string): Promise<string> {
-  const content = await projectFileText(s, path);
-  return `\n\nFile context: ${path}\n\`\`\`\n${content.slice(0, 32768)}${content.length > 32768 ? '\n[Context truncated at 32 KiB]' : ''}\n\`\`\``;
+async function fileContext(s: Session, raw: string): Promise<string> {
+  const content = await projectFileText(s, raw);
+  return `\n\nFile context: ${raw}\n\`\`\`\n${content.slice(0, 32768)}${content.length > 32768 ? '\n[Context truncated at 32 KiB]' : ''}\n\`\`\``;
 }
 /** `/wake` is handled here for every harness, so it works whether or not the CLI knows it. */
 const WAKE_SLASH: SlashCommand = { id: 'pandacode:wake', name: '/wake', description: 'Wake this thread later', argumentHint: '[30m | 9:00 | tomorrow] [message]', kind: 'action', source: 'PandaCode' };
@@ -9531,16 +9587,38 @@ function drawInspector(): void {
     filesViewKey = filesKey;
     return;
   }
-  if (state.jj?.isRepo && !state.jj.colocated) {
+  if (state.jj?.isRepo && !state.jj.colocated && (!activeRepoStatus() || activeRepoStatus()!.isPrimary)) {
     const jj = state.jj;
-    target.innerHTML = '<p class="inspector-hint" role="status">Loading changes…</p>';
+    const active = activeRepoStatus();
+    const mount = document.createElement('div');
+    mount.className = 'jj-panel-host';
+    mount.innerHTML = '<p class="inspector-hint" role="status">Loading changes…</p>';
+    if (state.repoStatuses.length > 1) {
+      const wrap = document.createElement('div');
+      wrap.className = 'changes-with-repos';
+      const bar = document.createElement('div');
+      bar.className = 'ds-seg repo-switcher';
+      bar.setAttribute('role', 'tablist');
+      bar.setAttribute('aria-label', 'Workspace repositories');
+      bar.innerHTML = state.repoStatuses.map(r => {
+        const selected = r.key === (active?.key ?? '');
+        const count = r.git.isRepo && r.git.files.length ? `<span class="repo-switcher-count">${r.git.files.length}</span>` : '';
+        return `<button type="button" role="tab" aria-selected="${selected}" data-action="select-repo-root" data-root="${escape(r.key)}" title="${escape(r.path)}">${escape(r.alias)}${count}</button>`;
+      }).join('');
+      trackSegment(bar, bar.querySelector<HTMLElement>('[aria-selected="true"]'));
+      wrap.append(bar, mount);
+      target.replaceChildren(wrap);
+    } else {
+      target.replaceChildren(mount);
+    }
+    const jjContext = () => ({ ...workspaceContext(), ...(active?.key ? { root: active.key } : {}) });
     void import('./jj').then(({ showJjPanel }) => {
       if (diffEpoch !== inspectorDiffEpoch || state.jj !== jj) return;
-      showJjPanel(target, jj, {
-        call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: () => workspaceContext(), changed: status => { state.jj = status; },
-        openDiff: (path, patch) => { selectedFileContext = workspaceContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
+      showJjPanel(mount, jj, {
+        call: (command, args) => call(command, { ...args, attended: true }), notify, notifyError, context: jjContext, changed: status => { state.jj = status; },
+        openDiff: (path, patch) => { selectedFileContext = jjContext(); state.selectedFile = path; state.selectedContent = patch; state.selectedKind = 'diff'; state.selectedStaged = false; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = chooseInspector(true); renderInspector(); },
       });
-    }).catch(error => { if (diffEpoch === inspectorDiffEpoch) target.textContent = errorText(error); });
+    }).catch(error => { if (diffEpoch === inspectorDiffEpoch) mount.textContent = errorText(error); });
     return;
   }
   if (!state.git?.isRepo) {
@@ -9597,18 +9675,26 @@ async function openFile(path: string, kind: 'file' | 'diff', staged = false, con
     if (context.sessionId && context.sessionId !== state.sessionId) await selectSession(context.sessionId);
     if (context.sessionId && context.sessionId !== state.sessionId) return;
     if (state.view !== 'conversation' && !state.boardPanel) setWorkspaceView('conversation');
-    await fileTabs.open(path, context, source);
+    await fileTabs.open(path, canonicalFileContext(context), source);
     ++fileRequest; state.selectedKind = ''; renderInspector(); return;
   }
   const request = ++fileRequest, generation = state.generation; const content = await call<string>('git_diff', { ...context, path, staged, attended: true }); if (request !== fileRequest || p.id !== state.projectId || generation !== state.generation) return;
   selectedFileContext = { ...context };
   state.selectedFile = path; state.selectedContent = content; state.selectedKind = kind; state.selectedStaged = staged; state.filePreviewLoading = false; inspectorSuppressed = false; state.inspector = userInitiated ? chooseInspector(true) : true; renderInspector();
 }
-function attachFile(path: string): void {
-  if (!session()) { notify('Start a task before attaching files.'); return; }
-  if (state.attachments.includes(path)) { notify('File already attached.'); return; }
+function attachFile(path: string, root?: string): void {
+  const s = session();
+  if (!s) { notify('Start a task before attaching files.'); return; }
+  const p = projectOf(s.projectId);
+  let token = path;
+  if (root && p && !isPrimaryRoot(root, p)) {
+    const key = workspaceRootKey(root);
+    const matched = projectRoots(p).find(r => !r.isPrimary && workspaceRootKey(r.key) === key);
+    if (matched) token = `@${matched.alias}/${path}`;
+  }
+  if (state.attachments.includes(token)) { notify('File already attached.'); return; }
   if (state.attachments.length >= 5) { notify('Attach up to 5 files per message.'); return; }
-  state.attachments.push(path); renderComposer(); notify('Attached ' + path.split('/').pop());
+  state.attachments.push(token); renderComposer(); notify('Attached ' + parseAttachedFile(s, token).label);
 }
 async function stage(paths: string[], staged: boolean, root = activeRepoRoot()): Promise<void> {
   if (!project() || !paths.length) return;
@@ -12257,7 +12343,7 @@ async function action(name: string, element: HTMLElement): Promise<void> {
     case 'open-diff': await openFile(element.dataset.path!, 'diff', element.dataset.staged === 'true'); break;
     case 'back-inspector': state.selectedKind = ''; renderInspector(); break;
     case 'attach': await attachments.openMenu(element); break;
-    case 'attach-file': attachFile(element.dataset.path!); break;
+    case 'attach-file': attachFile(element.dataset.path!, element.dataset.root || undefined); break;
     case 'detach': state.attachments = state.attachments.filter(p => p !== element.dataset.path); renderComposer(); break;
     case 'detach-prompt': attachments.remove(state.sessionId, element.dataset.id!); break;
     case 'edit-sketch': { const image = attachments.find(state.sessionId, element.dataset.id!); if (image?.kind === 'image') await openSketch(state.sessionId, image); break; }
