@@ -418,7 +418,8 @@ export default async function (pi) {
     if (app && (PLAN_APP_TOOLS.has(event.toolName) || DESIGN_APP_TOOLS.has(event.toolName))) return;
     if (READ_TOOLS.has(event.toolName)) {
       if (config.mode !== 'plan') return;
-      if (isSafePlanReadTool(event.toolName, event.input, config.cwd)) return;
+      const allowedRoots = [config.cwd, ...(Array.isArray(config.additionalDirs) ? config.additionalDirs : [])];
+      if (allowedRoots.some(root => isSafePlanReadTool(event.toolName, event.input, root))) return;
       return { block: true, reason: 'This tool target is unavailable in Plan mode.' };
     }
     if (config.mode === 'plan') return { block: true, reason: 'This tool is unavailable in Plan mode.' };

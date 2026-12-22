@@ -78,7 +78,7 @@ pub(super) const WEB_ASYNC_NO_SPAWN: &[&str] = &[
     "get_tool_output", "loom_compile_segment", "loom_compile_highlights",
     // Threads, projects, files and the composer (DB rows, the app's own files, in-process reads
     // of the checkout; no Git, no `rg`).
-    "add_project", "remove_project", "rename_project", "list_projects", "reorder_sessions", "list_sessions",
+    "add_project", "remove_project", "rename_project", "remove_workspace_folder", "reorder_workspace_folders", "list_projects", "reorder_sessions", "list_sessions",
     "pin_session", "dismiss_error_messages", "get_task", "create_session", "create_board_task",
     "update_task_details", "configure_session", "set_reasoning_effort", "get_messages", "get_subagent",
     "list_subagents", "discard_draft", "sessions_missing", "prompt_activity", "set_task_link",

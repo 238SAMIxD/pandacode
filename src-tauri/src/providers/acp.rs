@@ -564,11 +564,29 @@ fn apply_opencode_plan_host_tools(
     }
 }
 
-fn opencode_permission_policy(
+fn opencode_external_dir_policy(additional_dirs: &[PathBuf], fallback: &str) -> Value {
+    let mut rules = serde_json::Map::new();
+    rules.insert("*".into(), json!(fallback));
+    for dir in additional_dirs {
+        let plain = crate::workspace_folders::display_root_path(dir);
+        let trimmed = plain.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        rules.insert(trimmed.to_owned(), json!("allow"));
+        // Use forward-slash glob suffix on POSIX and Windows-friendly pattern for subtree reads/edits.
+        let glob_base = trimmed.replace('\\', "/");
+        rules.insert(format!("{glob_base}/**"), json!("allow"));
+    }
+    Value::Object(rules)
+}
+
+fn opencode_permission_policy_with_dirs(
     mode: &str,
     sandboxed_plan: bool,
     server_name: &str,
     registered_host_tools: &[&str],
+    additional_dirs: &[PathBuf],
 ) -> Value {
     let mut permission = match mode {
         "full" => json!({"*":"allow"}),
@@ -579,6 +597,10 @@ fn opencode_permission_policy(
         "plan" => json!({"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","lsp":"allow","webfetch":"allow","websearch":"allow","external_directory":"ask"}),
         _ => json!({"*":"ask","read":"allow","glob":"allow","grep":"allow"}),
     };
+    if !additional_dirs.is_empty() && mode != "full" {
+        let fallback = if mode == "plan" && sandboxed_plan { "deny" } else { "ask" };
+        permission["external_directory"] = opencode_external_dir_policy(additional_dirs, fallback);
+    }
     if mode == "plan" {
         apply_opencode_plan_host_tools(&mut permission, server_name, registered_host_tools);
     }
@@ -625,12 +647,19 @@ fn parse_opencode_json_object(text: &str) -> Option<Value> {
 /// connection cannot smuggle permissive rules or bypass Plan/unattended-plan
 /// isolation. Outside `plan` mode, unparseable text (e.g. OpenCode `{env:...}`
 /// placeholders) stays intact so the user's providers reach OpenCode.
-pub(super) fn enforce_opencode_inline_config(
+pub(super) fn enforce_opencode_inline_config_with_dirs(
     inherited: Option<&str>,
     mode: &str,
     sandboxed_plan: bool,
+    additional_dirs: &[PathBuf],
 ) -> String {
-    let permission = opencode_permission_policy(mode, sandboxed_plan, super::mcp_host::SERVER_NAME, &[]);
+    let permission = opencode_permission_policy_with_dirs(
+        mode,
+        sandboxed_plan,
+        super::mcp_host::SERVER_NAME,
+        &[],
+        additional_dirs,
+    );
     let mut inline = match inherited {
         Some(text) => match parse_opencode_json_object(text) {
             Some(obj) => obj,
@@ -652,11 +681,21 @@ pub(super) fn configuration_with_tools(
     sandboxed_plan: bool,
     registered_host_tools: &[&str],
 ) -> String {
+    configuration_with_tools_and_dirs(mode, sandboxed_plan, registered_host_tools, &[])
+}
+
+pub(super) fn configuration_with_tools_and_dirs(
+    mode: &str,
+    sandboxed_plan: bool,
+    registered_host_tools: &[&str],
+    additional_dirs: &[PathBuf],
+) -> String {
     configuration_with_tools_for(
         mode,
         sandboxed_plan,
         super::mcp_host::SERVER_NAME,
         registered_host_tools,
+        additional_dirs,
     )
 }
 
@@ -665,8 +704,15 @@ pub(super) fn configuration_with_tools_for(
     sandboxed_plan: bool,
     server_name: &str,
     registered_host_tools: &[&str],
+    additional_dirs: &[PathBuf],
 ) -> String {
-    let permission = opencode_permission_policy(mode, sandboxed_plan, server_name, registered_host_tools);
+    let permission = opencode_permission_policy_with_dirs(
+        mode,
+        sandboxed_plan,
+        server_name,
+        registered_host_tools,
+        additional_dirs,
+    );
     // Inline settings have the highest documented precedence and are private
     // to this process. Preserve existing inline settings, except permissions
     // which must follow the explicitly selected PandaCode policy.
@@ -937,11 +983,20 @@ impl Protocol {
                     self.acp_saw_any_usage_update = false;
                     self.early_kimi_commands = None;
                     let params = self.acp_resume_params.take().unwrap_or_else(|| {
-                        json!({
+                        let mut params = json!({
                             "cwd": launch::external_path(&self.config.cwd),
                             "mcpServers": self.mcp_server.iter().collect::<Vec<_>>(),
                             "sessionId": self.remote_id,
-                        })
+                        });
+                        if self.acp_can_additional_dirs && !self.config.additional_dirs.is_empty() {
+                            params["additionalDirectories"] = json!(self
+                                .config
+                                .additional_dirs
+                                .iter()
+                                .map(|dir| launch::external_path(dir))
+                                .collect::<Vec<_>>());
+                        }
+                        params
                     });
                     step.write.push(json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":params}));
                     self.acp_startup_status(&mut step);
@@ -968,14 +1023,23 @@ impl Protocol {
                             "Saved session could not be resumed; started a fresh session.",
                             None,
                         ));
+                        let mut fresh_params = json!({
+                            "cwd": launch::external_path(&self.config.cwd),
+                            "mcpServers": self.mcp_server.iter().collect::<Vec<_>>(),
+                        });
+                        if self.acp_can_additional_dirs && !self.config.additional_dirs.is_empty() {
+                            fresh_params["additionalDirectories"] = json!(self
+                                .config
+                                .additional_dirs
+                                .iter()
+                                .map(|dir| launch::external_path(dir))
+                                .collect::<Vec<_>>());
+                        }
                         step.write.push(json!({
                             "jsonrpc": "2.0",
                             "id": 2,
                             "method": "session/new",
-                            "params": {
-                                "cwd": launch::external_path(&self.config.cwd),
-                                "mcpServers": self.mcp_server.iter().collect::<Vec<_>>(),
-                            }
+                            "params": fresh_params,
                         }));
                         self.acp_startup_status(&mut step);
                         return Ok(step);
@@ -1010,6 +1074,8 @@ impl Protocol {
                     self.acp_can_load = capabilities["loadSession"] == true
                         || session_capability(capabilities, "load");
                     self.acp_can_close = session_capability(capabilities, "close");
+                    self.acp_can_additional_dirs =
+                        session_capability(capabilities, "additionalDirectories");
                     self.acp_resuming = false;
                     self.acp_load_fallback_tried = false;
                     self.acp_fresh_fallback_tried = false;
@@ -1044,6 +1110,14 @@ impl Protocol {
                         self.mcp_tool_names.clear();
                     }
                     let mut params = json!({"cwd":launch::external_path(&self.config.cwd),"mcpServers":self.acp_mcp_servers()});
+                    if self.acp_can_additional_dirs && !self.config.additional_dirs.is_empty() {
+                        params["additionalDirectories"] = json!(self
+                            .config
+                            .additional_dirs
+                            .iter()
+                            .map(|dir| launch::external_path(dir))
+                            .collect::<Vec<_>>());
+                    }
                     let method = if self.remote_id.is_empty() {
                         "session/new"
                     } else {
@@ -1522,14 +1596,19 @@ impl Protocol {
         let cached_locations = cached
             .map(|entry| entry.locations.as_slice())
             .filter(|locations| !locations.is_empty());
-        super::plan_reads::acp_plan_read_only_with_policy(
-            kind,
-            tool,
-            cached_input,
-            cached_locations,
-            &self.config.cwd,
-            self.plan_read_policy(),
-        )
+        let policy = self.plan_read_policy();
+        std::iter::once(&self.config.cwd)
+            .chain(self.config.additional_dirs.iter())
+            .any(|root| {
+                super::plan_reads::acp_plan_read_only_with_policy(
+                    kind,
+                    tool,
+                    cached_input,
+                    cached_locations,
+                    root,
+                    policy,
+                )
+            })
     }
 
     fn acp_plan_reject(
@@ -5160,6 +5239,7 @@ mod tests {
                 "evil__pandacode_design_write",
                 "*",
             ],
+            &[],
         );
         let value: Value = serde_json::from_str(&cfg_text).unwrap();
         assert_eq!(value["permission"]["*"], "deny");

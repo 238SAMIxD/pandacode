@@ -9,9 +9,10 @@ import type { OfficeKind } from './office-viewer';
 import { errorText } from './error-text';
 import type { CodeSelection, SelectedCode } from './diff-viewer';
 
-type Context = { projectId: string; sessionId?: string };
+type Context = { projectId: string; sessionId?: string; root?: string };
 /** `source` shows a viewer-handled file (e.g. an SVG) as text. */
 type Tab = { path: string; context: Context; content?: string | ArrayBuffer; reads?: number; source?: boolean; used?: number; draft?: string; editing?: boolean; saving?: boolean; stamp?: string; error?: string; editorKey?: string };
+const tabKey = (path: string, root?: string): string => root ? `${root}\0${path}` : path;
 /** Document bytes kept for tabs not on screen, across all tasks; evicted tabs read their file again when shown. */
 const DOCUMENT_CACHE_BYTES = 64 * 1024 * 1024;
 /** Keeps the shown file and the most recently used background content within the byte budget; text
@@ -71,10 +72,10 @@ export function createFileTabs(deps: Deps) {
   const floating = createFileWindow(pane, () => { const entry = thread(); if (entry) entry.visible = false; render(); }, deps.focusConversation);
 
   const thread = (): Thread | undefined => threads.get(key);
-  const current = (): Tab | undefined => thread()?.tabs.find(tab => tab.path === thread()!.active);
+  const current = (): Tab | undefined => thread()?.tabs.find(tab => tabKey(tab.path, tab.context.root) === thread()!.active);
   const name = (path: string) => path.split('/').pop() ?? path;
   const dirty = (tab: Tab) => tab.draft !== undefined && tab.draft !== tab.content;
-  const matches = (tab: Tab, context: Context, path: string) => tab.context.projectId === context.projectId && tab.context.sessionId === context.sessionId && (tab.path === path || tab.path.startsWith(path + '/'));
+  const matches = (tab: Tab, context: Context, path: string) => tab.context.projectId === context.projectId && tab.context.sessionId === context.sessionId && (tab.context.root ?? '') === (context.root ?? '') && (tab.path === path || tab.path.startsWith(path + '/'));
 
   /** Keeps the shown tab's bytes and the most recently shown background documents that fit the cache. */
   function trim(): void {
@@ -107,11 +108,11 @@ export function createFileTabs(deps: Deps) {
     strip.hidden = !entry?.tabs.length;
     view.hidden = !active || !entry?.visible;
     if (!entry?.tabs.length) { strip.innerHTML = ''; view.innerHTML = ''; return; }
-    const tabButton = (path: string, label: string, glyph: string) => {
-      const selected = entry.active === path;
-      return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(path)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(path)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
+    const tabButton = (id: string, path: string, label: string, glyph: string) => {
+      const selected = entry.active === id;
+      return `<div class="file-tab${selected ? ' selected' : ''}" role="presentation" data-tab="${escape(id)}"><button role="tab" aria-selected="${selected}" aria-controls="file-view" tabindex="${selected ? 0 : -1}" data-file-tab="select" title="${escape(path)}">${glyph}<span>${escape(label)}</span></button><button class="icon-button" tabindex="-1" data-file-tab="close" aria-label="Close ${escape(name(path))}" title="Close (Delete)">${icon('close')}</button></div>`;
     };
-    strip.innerHTML = entry.tabs.map(tab => tabButton(tab.path, name(tab.path) + (dirty(tab) ? ' ●' : ''), fileIcon(name(tab.path), false))).join('');
+    strip.innerHTML = entry.tabs.map(tab => tabButton(tabKey(tab.path, tab.context.root), tab.path, name(tab.path) + (dirty(tab) ? ' ●' : ''), fileIcon(name(tab.path), false))).join('');
     if (!active || !entry.visible) { view.innerHTML = ''; return; }
     const attach = deps.canAttach(active.context) ? `<button data-file-tab="attach">${icon('attach')} Attach</button>` : '';
     const preview = isPreviewableFile(active.path) ? `<button class="icon-button" data-file-tab="preview" aria-label="Preview in browser" title="Preview in browser">${icon('globe')}</button>` : '';
@@ -181,18 +182,22 @@ export function createFileTabs(deps: Deps) {
     }
   }
 
-  function activate(path: string): void {
+  function activate(id: string): void {
     const entry = thread(); if (!entry) return;
-    entry.active = path; render();
+    entry.active = id; render();
     const tab = current(); if (tab) void load(tab);
   }
 
-  function close(path: string, entry = thread()): void {
+  function close(id: string, entry = thread()): void {
     if (!entry) return;
-    const index = entry.tabs.findIndex(tab => tab.path === path); if (index < 0) return;
+    const index = entry.tabs.findIndex(tab => tabKey(tab.path, tab.context.root) === id || tab.path === id); if (index < 0) return;
     if (dirty(entry.tabs[index]) || entry.tabs[index].saving) { deps.notify('Save or discard edits before closing this file.'); return; }
-    entry.tabs = entry.tabs.filter(tab => tab.path !== path);
-    if (entry.active === path) entry.active = (entry.tabs[index] ?? entry.tabs[index - 1])?.path ?? '';
+    const removedKey = tabKey(entry.tabs[index].path, entry.tabs[index].context.root);
+    entry.tabs = entry.tabs.filter(tab => tabKey(tab.path, tab.context.root) !== removedKey);
+    if (entry.active === removedKey) {
+      const fallback = entry.tabs[index] ?? entry.tabs[index - 1];
+      entry.active = fallback ? tabKey(fallback.path, fallback.context.root) : '';
+    }
     if (entry !== thread()) return;
     render(); const tab = current(); if (tab) void load(tab);
   }
@@ -205,7 +210,7 @@ export function createFileTabs(deps: Deps) {
     if (discard) discard.disabled = Boolean(tab.saving) || !dirty(tab);
     syncSelection();
     for (const entry of thread()?.tabs ?? []) {
-      const label = strip.querySelector<HTMLElement>(`[data-tab="${CSS.escape(entry.path)}"] [role="tab"]>span`);
+      const label = strip.querySelector<HTMLElement>(`[data-tab="${CSS.escape(tabKey(entry.path, entry.context.root))}"] [role="tab"]>span`);
       if (label) label.textContent = name(entry.path) + (dirty(entry) ? ' ●' : '');
     }
   }
@@ -272,7 +277,7 @@ export function createFileTabs(deps: Deps) {
   pane.addEventListener('keydown', event => {
     if (!(event.metaKey || event.ctrlKey) || isImeKey(event)) return;
     if (event.key.toLowerCase() === 's') { event.preventDefault(); event.stopPropagation(); const tab = current(); if (tab) void save(tab); }
-    if (event.key.toLowerCase() === 'w') { event.preventDefault(); event.stopPropagation(); const tab = current(); if (tab) close(tab.path); }
+    if (event.key.toLowerCase() === 'w') { event.preventDefault(); event.stopPropagation(); const tab = current(); if (tab) close(tabKey(tab.path, tab.context.root)); }
   });
 
   strip.addEventListener('click', event => {
@@ -290,7 +295,7 @@ export function createFileTabs(deps: Deps) {
     if (!entry || !['ArrowLeft', 'ArrowRight', 'Home', 'End', 'Delete'].includes(event.key) || !(event.target as Element).matches('[role="tab"]')) return;
     event.preventDefault();
     if (event.key === 'Delete') { if (entry.active) close(entry.active); return; }
-    const order = entry.tabs.map(tab => tab.path), index = order.indexOf(entry.active);
+    const order = entry.tabs.map(tab => tabKey(tab.path, tab.context.root)), index = order.indexOf(entry.active);
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? order.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + order.length) % order.length;
     activate(order[next]);
   });
@@ -327,30 +332,37 @@ export function createFileTabs(deps: Deps) {
       let entry = thread();
       if (!entry) { entry = { workspace, tabs: [], active: '', visible: true }; threads.set(key, entry); }
       entry.visible = true;
+      const id = tabKey(path, context.root);
       const fresh: Tab = { path, context: { ...context }, ...(source ? { source } : {}) };
-      const existing = entry.tabs.find(tab => tab.path === path);
+      const existing = entry.tabs.find(tab => tabKey(tab.path, tab.context.root) === id);
       if (!existing) entry.tabs = [...entry.tabs, fresh];
       else if (Boolean(existing.source) !== source) {
-        if (dirty(existing) || existing.saving) { deps.notify('Save or discard edits before changing the file view.'); activate(path); return; }
+        if (dirty(existing) || existing.saving) { deps.notify('Save or discard edits before changing the file view.'); activate(id); return; }
         entry.tabs = entry.tabs.map(tab => tab === existing ? fresh : tab);
       }
-      activate(path);
+      activate(id);
       pane.focus({ preventScroll: true });
     },
     /** Re-reads the file on screen, e.g. after an agent run may have changed it. */
     reload(): void {
       const entry = thread(), tab = current(); if (!entry || !tab || tab.saving || dirty(tab)) return;
-      const path = tab.path;
+      const path = tab.path, id = tabKey(tab.path, tab.context.root);
       void deps.call<string>('workspace_file_stamp', { ...tab.context, path: tab.path }).then(stamp => {
         if (entry.tabs.includes(tab) && tab.path === path && stamp !== tab.stamp) void load(tab);
-      }, () => { if (entry.tabs.includes(tab) && tab.path === path && tab.stamp) close(tab.path, entry); });
+      }, () => { if (entry.tabs.includes(tab) && tab.path === path && tab.stamp) close(id, entry); });
     },
     hasChanges(context: Context, path: string): boolean { return [...threads.values()].some(entry => entry.tabs.some(tab => matches(tab, context, path) && (dirty(tab) || tab.saving))); },
     remap(context: Context, path: string, next?: string): void {
       for (const entry of threads.values()) for (const tab of [...entry.tabs]) {
         if (!matches(tab, context, path)) continue;
-        if (next === undefined) close(tab.path, entry);
-        else { const renamed = next + tab.path.slice(path.length); if (entry.active === tab.path) entry.active = renamed; tab.path = renamed; tab.stamp = undefined; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1; }
+        const oldId = tabKey(tab.path, tab.context.root);
+        if (next === undefined) close(oldId, entry);
+        else {
+          const renamed = next + tab.path.slice(path.length);
+          const newId = tabKey(renamed, tab.context.root);
+          if (entry.active === oldId) entry.active = newId;
+          tab.path = renamed; tab.stamp = undefined; tab.editorKey = crypto.randomUUID(); tab.reads = (tab.reads ?? 0) + 1;
+        }
       }
       render();
       const tab = current(); if (tab && tab.stamp === undefined) void load(tab);
