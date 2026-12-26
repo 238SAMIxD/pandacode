@@ -211,6 +211,7 @@ pub(super) fn plan_read_only(tool: &str, input: &Value, cwd: &Path) -> bool {
     plan_read_only_with_policy(tool, input, cwd, PlanReadPolicy::Interactive)
 }
 
+#[cfg(test)]
 pub(super) fn plan_read_only_with_policy(
     tool: &str,
     input: &Value,
@@ -271,6 +272,7 @@ pub(super) fn acp_plan_read_only(
     )
 }
 
+#[cfg(all(test, unix))]
 pub(super) fn acp_plan_read_only_with_policy(
     kind: &str,
     tool_call: &Value,
@@ -395,6 +397,7 @@ fn is_known_local_search_title(title: &str) -> bool {
         .any(|token| ACP_LOCAL_SEARCH_TOOLS.contains(&token))
 }
 
+#[cfg(test)]
 fn acp_allowed_with_policy(
     kind: &str,
     tool_call: &Value,
@@ -443,6 +446,7 @@ fn in_any_root(
         .any(|(root, canon)| in_cwd(target, root, home, Some(canon)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acp_allowed_with_policy_and_dirs(
     kind: &str,
     tool_call: &Value,

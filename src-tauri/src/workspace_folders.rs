@@ -95,7 +95,7 @@ fn strip_verbatim_on(raw: &str, windows: bool) -> String {
         }
     }
     if let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix(r"\??\")) {
-        if rest.as_bytes().len() >= 2
+        if rest.len() >= 2
             && rest.as_bytes()[0].is_ascii_alphabetic()
             && rest.as_bytes()[1] == b':'
         {
@@ -967,7 +967,7 @@ mod tests {
         assert!(hits.iter().any(|e| e.root_alias.as_deref() == Some("primary") && e.path == "docs/guide.md"));
 
         // search_text_multi caps total matches at MAX_MATCHES (2000).
-        let text_hits = crate::workspace::search_text_multi(&roots, "needle".into(), false, false, false).unwrap();
+        let text_hits = crate::workspace::search_text_multi(&roots, "needle", false, false, false).unwrap();
         let total_matches: usize = text_hits.files.iter().map(|f| f.matches.len()).sum();
         assert_eq!(total_matches, 2000);
         assert!(text_hits.truncated);

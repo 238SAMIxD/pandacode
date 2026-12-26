@@ -4525,7 +4525,8 @@ fn a_missing_attended_flag_starts_terminals_and_checks_unattended() {
         ("commit_message_generate(", "blocking_as(unattended(attended), move ||"),
         ("github_merge_pull_request(", "blocking_as(unattended(attended), move ||"),
         ("remove_worktree(", "remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended))"),
-        ("remove_task_worktree(", "blocking_as(unattended, move ||"),
+        ("remove_task_worktree(", "remove_task_worktree_for(state, session_id, delete_branch, None, trust, unattended)"),
+        ("remove_task_worktree_for(", "blocking_as(unattended, move ||"),
         ("run_turn_checks(", "let unattended = unattended(attended) || turn_origin::follow_up_unattended(&session_id);"),
     ] {
         let start = lib.find(&format!("async fn {command}")).unwrap_or_else(|| panic!("{command}"));
@@ -4732,12 +4733,14 @@ fn remove_project_in(store: &Arc<Mutex<Store>>, agents: &Agents, project_id: &st
     removed.map(|_| session_ids)
 }
 
+type WorktreeBinding = (String, String, bool);
+
 fn relink_project_in(
     store: &Arc<Mutex<Store>>,
     agents: &Agents,
     project_id: &str,
     path: &std::path::Path,
-) -> Result<(Project, Vec<(String, String, bool)>)> {
+) -> Result<(Project, Vec<WorktreeBinding>)> {
     let (path, chats) = Store::prepare_project_relink(path)?;
     let (agents, _mode_gate) = lock_agents_with_mode_gate(agents)?;
     let _store_order =
@@ -9976,6 +9979,7 @@ async fn git_compare(
     let root = state.root_for(&project_id, session_id.as_deref(), root.as_deref())?;
     blocking_as(unattended(attended), move || workspace::git_compare(&root, &base, commit.as_deref(), workspace::Trust::Desktop)).await
 }
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn git_compare_diff(
     state: State<'_, AppState>,
@@ -10022,6 +10026,7 @@ async fn git_commit(
 }
 /// A commit message written by the chosen agent: one read-only run of its CLI,
 /// which never commits anything itself (see `commit_message`).
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn commit_message_generate(
     state: State<'_, AppState>,
@@ -10601,6 +10606,7 @@ fn stored_worktree_paths_for(
 /// Briefly checks `agents` -> `task_mode_gate::write` -> `store` -> `LIVE_HARNESSES` -> `WORKTREE_OPS`
 /// (preserving the global lock hierarchy), reserves `session_id` in `WORKTREE_OPS`, and releases
 /// every global lock before returning so blocking `git` worktree subprocesses never hold them.
+#[cfg(test)]
 fn reserve_worktree_op(
     agents: &Agents,
     store: &Arc<Mutex<Store>>,
@@ -10779,14 +10785,7 @@ async fn remove_worktree(
         )
         .await;
     }
-    remove_task_worktree(
-        &state,
-        session_id,
-        delete_branch.unwrap_or(false),
-        workspace::Trust::Desktop,
-        unattended(attended),
-    )
-    .await
+    remove_task_worktree(&state, session_id, delete_branch.unwrap_or(false), workspace::Trust::Desktop, unattended(attended)).await
 }
 
 /// `remove_worktree`, and the phone's `worktree.remove` with its [`workspace::Trust`]; an
@@ -12874,6 +12873,7 @@ fn manage_workspace_entry_in(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn manage_workspace_entry(
     app: tauri::AppHandle,
@@ -13810,6 +13810,7 @@ async fn search_files(
     })
     .await
 }
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn search_text(
     state: State<'_, AppState>,
